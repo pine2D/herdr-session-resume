@@ -48,7 +48,7 @@ ARG_SPECS = {
         "value": {"-m", "--model", "-p", "--profile", "-s", "--sandbox", "-a",
                   "--ask-for-approval", "-c", "--config", "--add-dir", "--enable",
                   "--disable", "--local-provider"},
-        "flag": {"--search", "--oss", "--no-alt-screen", "--strict-config"},
+        "flag": {"--search", "--oss", "--no-alt-screen", "--no-daemon", "--strict-config"},
         "danger_flag": {"--dangerously-bypass-approvals-and-sandbox", "--yolo",
                         "--approve-for-me", "--dangerously-bypass-hook-trust"},
         "danger_value": {("-s", "danger-full-access"), ("--sandbox", "danger-full-access")},

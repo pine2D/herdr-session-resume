@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Carry over `--no-daemon` when resuming Codex CLI sessions (`codex resume <id> --no-daemon`) so standalone Herdr terminals keep their per-pane isolation after a restart.
+
 ## [0.1.0] - 2026-11-03
 
 First release: when a Herdr terminal is restored after herdr-core stops, WSL shuts down, or the system reboots, the agent session that was running in it resumes automatically.

@@ -30,7 +30,7 @@ $ claude --resume e9636db5-3a61-4787-b2be-9d2bfb84d9b7 --model opus --permission
 | agent | 恢复命令 | 带回的启动参数 |
 |---|---|---|
 | Claude Code | `claude --resume <id>` | `--model`、`--permission-mode`、`--effort`、`--add-dir`、`--agent`、`--settings`、`--mcp-config` 等 |
-| Codex CLI | `codex resume <id>` | `-m`、`-p`、`-s`、`-a`、`-c`、`--add-dir`、`--search` 等 |
+| Codex CLI | `codex resume <id>` | `-m`、`-p`、`-s`、`-a`、`-c`、`--add-dir`、`--search`、`--no-daemon` 等 |
 | Pi | `pi --session <id>` | 模型和思考级别由 Pi 的会话文件自己恢复 |
 
 跳过权限确认或沙箱的参数（如 `--dangerously-skip-permissions`、`--yolo`）默认**不会**被带回。

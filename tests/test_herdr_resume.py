@@ -39,10 +39,24 @@ class FilterArgsTest(unittest.TestCase):
 
     def test_codex_resume_subcommand_and_cd(self):
         sid = "01a19d1b-7d4c-79d2-80c8-6014046f639d"
-        kept, _, values = hr.filter_args("codex", ["codex", "resume", sid, "-C", "sub", "-c", "a=1"])
-        self.assertEqual(kept, ["-c", "a=1"])
+        kept, _, values = hr.filter_args("codex", ["codex", "resume", sid, "--no-daemon", "-C", "sub", "-c", "a=1"])
+        self.assertEqual(kept, ["--no-daemon", "-c", "a=1"])
         self.assertEqual(values["resume_id"], sid)
         self.assertEqual(hr.codex_cwd({"cwd": "/w"}, values), "/w/sub")
+        self.assertEqual(
+            hr.resume_command("codex", sid, kept, False),
+            ["codex", "resume", sid, "--no-daemon", "-c", "a=1"],
+        )
+
+    def test_codex_standalone_no_daemon_carried_over(self):
+        sid = "01a19d1b-7d4c-79d2-80c8-6014046f639d"
+        kept, dropped, _ = hr.filter_args("codex", ["codex", "--no-daemon", "-m", "gpt-5.4", "initial prompt"])
+        self.assertEqual(kept, ["--no-daemon", "-m", "gpt-5.4"])
+        self.assertIn("initial prompt", dropped)
+        self.assertEqual(
+            hr.resume_command("codex", sid, kept, False),
+            ["codex", "resume", sid, "--no-daemon", "-m", "gpt-5.4"],
+        )
 
     def test_resume_commands(self):
         self.assertEqual(hr.resume_command("claude", "S", ["--model", "m"], False),

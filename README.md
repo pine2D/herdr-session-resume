@@ -30,7 +30,7 @@ Only the machine running herdr-core matters, not where the Herdr App runs. It wo
 | Agent | Resume command | Launch options carried over |
 |---|---|---|
 | Claude Code | `claude --resume <id>` | `--model`, `--permission-mode`, `--effort`, `--add-dir`, `--agent`, `--settings`, `--mcp-config`, and others |
-| Codex CLI | `codex resume <id>` | `-m`, `-p`, `-s`, `-a`, `-c`, `--add-dir`, `--search`, and others |
+| Codex CLI | `codex resume <id>` | `-m`, `-p`, `-s`, `-a`, `-c`, `--add-dir`, `--search`, `--no-daemon`, and others |
 | Pi | `pi --session <id>` | Pi restores the model and thinking level from its own session file |
 
 Options that skip permission prompts or the sandbox (such as `--dangerously-skip-permissions` or `--yolo`) are **not** carried over by default.

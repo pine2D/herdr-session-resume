@@ -40,7 +40,7 @@
 - `hc server stop` 后 start，或 SIGKILL core + holder + 全部子进程（等同 WSL 关机）：开了 keep 的终端地址、`HC_TERMINAL_ID`、labels 都不变，core 在终端**初始** cwd 起一个新 shell。
 - `hc get <t>`：顶层 `pid` 是终端的根 shell；`foreground` 给出前台进程组 leader 的 argv、cwd、pid；顶层 `cwd` 是终端创建时的目录。
 - Claude Code：`~/.claude/sessions/<pid>.json` 里有 `sessionId`、`cwd`、`procStart`（等于 `/proc/<pid>/stat` 第 22 字段）。`--resume` 后会话 ID 不变。该目录不会清理旧文件，pid 会被复用，必须核对 procStart。
-- Codex 0.166：TUI 进程不持有 rollout 文件，文件由共享的 app-server 守护进程持有。会话只能查 `$CODEX_HOME/state_*.sqlite` 的 `threads` 表：cwd 相同、未归档、source 不是 subagent、`updated_at_ms` 不早于进程启动时间。Codex 的 hook 在守护进程里运行，拿不到 `HC_TERMINAL_ID`。
+- Codex 0.166 / 0.172：共享模式下 TUI 进程不持有 rollout 文件，文件由共享的 app-server 守护进程持有，且守护进程环境会冻结首次拉起时的终端身份；Herdr 内通常以 `codex --no-daemon` 独立模式运行以隔离面板环境，恢复命令保持 `codex resume <id> --no-daemon` 次序（兼容 Herdr `agent-metrics` 对 `argv[1:3] == ["resume", id]` 的匹配）。会话统一查 `$CODEX_HOME/state_*.sqlite` 的 `threads` 表：cwd 相同、未归档、source 不是 subagent、`updated_at_ms` 不早于进程启动时间。
 - Pi：进程名会被改写为 `pi`，argv 不可见。会话文件在 `~/.pi/agent/sessions/<编码后的 cwd>/<时间>_<id>.jsonl`，首行 `{"type":"session","id":…,"cwd":…}`，发出第一条消息之后才会生成。
 - agent 升级后，上面这些来源可能会变。出现解析失败时，先用 `herdr-resume snapshot --dry-run` 对照真实会话核实。
 
@@ -84,7 +84,7 @@ hc server start && hc server status   # 核对 core id 不是 default 的那个
 |---|---|---|
 | herdr-core / hc | 0.1.16 | `hc ls/get --json`、keep 恢复、socket 路径 |
 | Claude Code | 2.1.316 | `~/.claude/sessions/<pid>.json`、`--resume` |
-| Codex CLI | 0.166.0 | `state_*.sqlite` 的 `threads` 表、`codex resume` |
+| Codex CLI | 0.172.0 | `state_*.sqlite` 的 `threads` 表、`codex resume`、`--no-daemon` |
 | Pi | 1.4.0 | `~/.pi/agent/sessions/**.jsonl` 首行、`--session` |
 
 如果某个工具的会话来源变了，在解析函数里兼容新旧两种格式；做不到兼容时，在 CHANGELOG 里写明最低支持版本。
