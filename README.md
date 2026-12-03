@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Bring your Claude Code, Codex, and Pi sessions back after a [Herdr](https://herdr.dev) restart.
+Bring your Claude Code, Codex, Pi, and Antigravity CLI (`agy`) sessions back after a [Herdr](https://herdr.dev) restart.
 
 When Herdr restarts, it restores your spaces, tabs, and splits, but every terminal comes back as an empty shell: the agent that was running there is gone, and you have to `--resume` each one by hand. herdr-resume remembers which session each terminal was running. When the terminal is restored, it changes to the original directory and resumes the same conversation with the original launch options:
 
@@ -32,6 +32,7 @@ Only the machine running herdr-core matters, not where the Herdr App runs. It wo
 | Claude Code | `claude --resume <id>` | `--model`, `--permission-mode`, `--effort`, `--add-dir`, `--agent`, `--settings`, `--mcp-config`, and others |
 | Codex CLI | `codex resume <id>` | `-m`, `-p`, `-s`, `-a`, `-c`, `--add-dir`, `--search`, `--no-daemon`, and others |
 | Pi | `pi --session <id>` | Pi restores the model and thinking level from its own session file |
+| Antigravity CLI (`agy`) | `agy --conversation <id>` | `--model`, `--effort`, `--mode`, `--agent`, `--add-dir`, `--project`, `--sandbox` |
 
 Options that skip permission prompts or the sandbox (such as `--dangerously-skip-permissions` or `--yolo`) are **not** carried over by default.
 
@@ -81,6 +82,7 @@ Set these environment variables in `~/.zshrc` before the `source` line:
 - **Up to 15 seconds can be missed.** The service records every 15 seconds, so a session started in the last few seconds before a crash may not be recorded.
 - **Several Codex sessions in one directory.** herdr-resume cannot tell them apart. Instead of resuming automatically, it opens the `codex resume` session picker so you can choose.
 - **Pi launch options.** Pi rewrites its process name, so its launch options cannot be read; the model and thinking level come back only through Pi's session file.
+- **Antigravity CLI (`agy`) exclusions.** Non-interactive runs (`-p`/`--print`, `stream-json`), `--remote-agent` sessions, and sessions launched with ephemeral `--settings` (which cannot be replayed safely without risking secret leakage or permission drift) are not recorded.
 - **zsh only.** bash and fish are not supported yet.
 
 ## Troubleshooting
@@ -117,7 +119,7 @@ herdr-resume runs entirely on the core side. It does not change any agent config
 
 ## How it works
 
-1. Every 15 seconds, the user service uses `hc` to see what each terminal is running in the foreground, then looks up the current session ID in the session records of Claude Code, Codex, or Pi.
+1. Every 15 seconds, the user service uses `hc` to see what each terminal is running in the foreground, then looks up the current session ID in the session records of Claude Code, Codex, Pi, or Antigravity CLI (`agy`).
 2. A restored Herdr terminal keeps its terminal ID but starts a new shell. Before that shell shows its first prompt, it checks for a record for this terminal. If the recorded agent is no longer running and this shell is the terminal's own shell, it claims the record and runs the resume command.
 3. When you quit an agent and your prompt returns, the record is deleted immediately, so a later restart does not bring it back.
 4. While the core is not running, the service does not call `hc`, because any `hc` command starts the core.

@@ -42,6 +42,7 @@
 - Claude Code：`~/.claude/sessions/<pid>.json` 里有 `sessionId`、`cwd`、`procStart`（等于 `/proc/<pid>/stat` 第 22 字段）。`--resume` 后会话 ID 不变。该目录不会清理旧文件，pid 会被复用，必须核对 procStart。
 - Codex 0.166 / 0.172：共享模式下 TUI 进程不持有 rollout 文件，文件由共享的 app-server 守护进程持有，且守护进程环境会冻结首次拉起时的终端身份；Herdr 内通常以 `codex --no-daemon` 独立模式运行以隔离面板环境，恢复命令保持 `codex resume <id> --no-daemon` 次序（兼容 Herdr `agent-metrics` 对 `argv[1:3] == ["resume", id]` 的匹配）。会话统一查 `$CODEX_HOME/state_*.sqlite` 的 `threads` 表：cwd 相同、未归档、source 不是 subagent、`updated_at_ms` 不早于进程启动时间。
 - Pi：进程名会被改写为 `pi`，argv 不可见。会话文件在 `~/.pi/agent/sessions/<编码后的 cwd>/<时间>_<id>.jsonl`，首行 `{"type":"session","id":…,"cwd":…}`，发出第一条消息之后才会生成。
+- Antigravity CLI（`agy` 1.5.23）：活跃与空闲交互进程均通过 `/proc/<pid>/fd` 持有 `~/.gemini/antigravity-cli/presence/<uuid>.lock` 的唯一 `FLOCK ADVISORY WRITE` 锁，同目录多标签无歧义；解析时核对 `fdinfo` 锁行的锁主 PID、`dev:ino` 与 `stat(lock_path)`、扫描前后 `proc_start`，并确认 `conversations/<uuid>.db` 存在（零锁或多锁一律 fail-closed，不读 SQLite WAL）。`agy` 不走 `inherit_entry` 与 CLI ID 兜底，非 `claimed` 宽限期内失锁立即作废旧条目（`drop-unresolved`），避免 `/new` 后误恢复旧会话。使用 Go `flag` 解析习惯，单/双横线等价；显式排除非交互（`-p`/`--print`/`--prompt`、`stream-json`、`--output-format=json`、`--json-schema`）、`--remote-agent=true` 与 `--settings`；子命令不持锁自然跳过。
 - agent 升级后，上面这些来源可能会变。出现解析失败时，先用 `herdr-resume snapshot --dry-run` 对照真实会话核实。
 
 ## 验证
@@ -82,10 +83,11 @@ hc server start && hc server status   # 核对 core id 不是 default 的那个
 
 | 组件 | 验证版本 | 依赖的接口 |
 |---|---|---|
-| herdr-core / hc | 0.1.16 | `hc ls/get --json`、keep 恢复、socket 路径 |
+| herdr-core / hc | 0.1.16 / 0.1.22 | `hc ls/get --json`、keep 恢复、socket 路径 |
 | Claude Code | 2.1.316 | `~/.claude/sessions/<pid>.json`、`--resume` |
 | Codex CLI | 0.172.0 | `state_*.sqlite` 的 `threads` 表、`codex resume`、`--no-daemon` |
 | Pi | 1.4.0 | `~/.pi/agent/sessions/**.jsonl` 首行、`--session` |
+| Antigravity CLI (`agy`) | 1.5.23 | `/proc/<pid>/fd` + `fdinfo` `presence/<id>.lock`（`FLOCK WRITE`）、`conversations/<id>.db`、`--conversation` |
 
 如果某个工具的会话来源变了，在解析函数里兼容新旧两种格式；做不到兼容时，在 CHANGELOG 里写明最低支持版本。
 

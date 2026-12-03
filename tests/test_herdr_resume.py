@@ -63,6 +63,143 @@ class FilterArgsTest(unittest.TestCase):
                          ["claude", "--resume", "S", "--model", "m"])
         self.assertEqual(hr.resume_command("codex", "S", [], True), ["codex", "resume"])
         self.assertEqual(hr.resume_command("pi", "S", [], False), ["pi", "--session", "S"])
+        self.assertEqual(hr.resume_command("agy", "S", ["--model", "pro"], False),
+                         ["agy", "--conversation", "S", "--model", "pro"])
+
+    def test_agy_keeps_whitelist_and_sanitizes_prompts_and_bools(self):
+        sid = "f2ae2596-9d21-4f6b-8837-2726ed35414b"
+        kept, dropped, _ = hr.filter_args("agy", [
+            "agy", "-model", "pro", "--effort=high", "--mode", "auto",
+            "--add-dir", "/a", "--add-dir", "/b", "--project", "p1", "--agent", "main",
+            "--sandbox=T", "-r", sid, "--i", "--secret-prompt", "-i", "--",
+            "--log-file", "/tmp/agy.log", "--remote-control", "--", "--secret-after-dd",
+        ])
+        self.assertEqual(kept, [
+            "--model", "pro", "--effort=high", "--mode", "auto",
+            "--add-dir", "/a", "--add-dir", "/b", "--project", "p1", "--agent", "main",
+            "--sandbox",
+        ])
+        names = hr.dropped_names(dropped)
+        self.assertIn("--remote-control", names)
+        self.assertIn("<positional/value>", names)
+        for secret in ("--secret-prompt", "--secret-after-dd", "/tmp/agy.log", sid):
+            self.assertNotIn(secret, kept)
+            self.assertNotIn(secret, names)
+
+        # --sandbox=false 及先真后假均不得保留
+        kept, dropped, _ = hr.filter_args("agy", ["agy", "--sandbox=true", "--sandbox=false"])
+        self.assertEqual(kept, [])
+        self.assertIn("--sandbox", hr.dropped_names(dropped))
+
+        # 危险参数默认丢弃；允许时也遵循后值覆盖前值
+        kept, dropped, _ = hr.filter_args("agy", ["agy", "--dangerously-skip-permissions"])
+        self.assertEqual(kept, [])
+        self.assertIn("--dangerously-skip-permissions", hr.dropped_names(dropped))
+        kept, _, _ = hr.filter_args("agy", ["agy", "--dangerously-skip-permissions"], allow_dangerous=True)
+        self.assertEqual(kept, ["--dangerously-skip-permissions"])
+        kept, _, _ = hr.filter_args(
+            "agy",
+            ["agy", "--dangerously-skip-permissions=true", "--dangerously-skip-permissions=false"],
+            allow_dangerous=True,
+        )
+        self.assertEqual(kept, [])
+
+
+class AgyClassifyAndResolveTest(unittest.TestCase):
+    UID1 = "07558199-683c-4df1-8fa9-05a1812659de"
+    UID2 = "99355128-7432-493d-9268-3ddfaf113e67"
+
+    def test_classify_excludes_non_interactive_remote_and_settings(self):
+        for argv in (
+            ["agy"],
+            ["/home/u/.local/bin/agy", "--model", "pro"],
+            ["agy", "--remote-agent=false"],
+            ["agy", "-i", "--settings"],
+            ["agy", "-v", "1"],
+        ):
+            self.assertEqual(hr.classify({"name": "agy", "argv": argv}), "agy", argv)
+        for argv in (
+            [],
+            [None],
+            ["agy", "-p", "hi"],
+            ["agy", "--p", "hi"],
+            ["agy", "--print=hi"],
+            ["agy", "--prompt", "hi"],
+            ["agy", "--input-format", "stream-json"],
+            ["agy", "--output-format=json"],
+            ["agy", "--json-schema", "{}"],
+            ["agy", "--remote-agent"],
+            ["agy", "--remote-agent=true"],
+            ["agy", "--settings", "/tmp/strict.json"],
+            ["agy", "-v", "1", "--settings", "{}"],
+        ):
+            self.assertIsNone(hr.classify({"name": "agy", "argv": argv}), argv)
+
+    def _make_fake_proc_lock(self, proc_root: Path, data_dir: Path, pid: int, fd_num: str,
+                             cid: str, *, create_db=True, lock_pid=None, lock_mode="WRITE",
+                             override_ino=None, target_suffix=""):
+        presence = data_dir / "presence"
+        presence.mkdir(parents=True, exist_ok=True)
+        lock_file = presence / f"{cid}.lock"
+        lock_file.write_text("")
+        if create_db:
+            convs = data_dir / "conversations"
+            convs.mkdir(parents=True, exist_ok=True)
+            (convs / f"{cid}.db").write_bytes(b"sqlite")
+        st = lock_file.stat()
+        dev_ino = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{override_ino or st.st_ino}"
+        fd_dir = proc_root / str(pid) / "fd"
+        fdinfo_dir = proc_root / str(pid) / "fdinfo"
+        fd_dir.mkdir(parents=True, exist_ok=True)
+        fdinfo_dir.mkdir(parents=True, exist_ok=True)
+        target = str(lock_file.resolve()) + target_suffix
+        os.symlink(target, fd_dir / fd_num)
+        lp = pid if lock_pid is None else lock_pid
+        (fdinfo_dir / fd_num).write_text(
+            f"pos:\t0\nflags:\t0100002\nlock:\t1: FLOCK  ADVISORY  {lock_mode} {lp} {dev_ino} 0 EOF\n"
+        )
+        return lock_file
+
+    def test_resolve_agy_lock_verification_and_edge_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            proc_root = tmp / "proc"
+            real_data = tmp / "real-agy"
+            link_data = tmp / "link-agy"
+            real_data.mkdir()
+            os.symlink(real_data, link_data)
+
+            # 1) 经软链数据目录解析唯一写锁 + 对应 .db
+            self._make_fake_proc_lock(proc_root, real_data, 200, "14", self.UID1)
+            with mock.patch.object(hr, "PROC_ROOT", proc_root), \
+                    mock.patch.object(hr, "agy_data_dir", lambda: link_data), \
+                    mock.patch.object(hr, "proc_start", lambda p: 42 if p == 200 else None):
+                got = hr.resolve_agy({"pid": 200, "cwd": "/proj"}, {})
+                self.assertEqual(got, {"session_id": self.UID1, "cwd": "/proj", "agent_start": 42})
+
+                # 2) 缺 conversations/<id>.db 不录
+                (real_data / "conversations" / f"{self.UID1}.db").unlink()
+                self.assertIsNone(hr.resolve_agy({"pid": 200, "cwd": "/proj"}, {}))
+                (real_data / "conversations" / f"{self.UID1}.db").write_bytes(b"sqlite")
+
+                # 3) 多锁（>1 UUID）fail-closed
+                self._make_fake_proc_lock(proc_root, real_data, 200, "15", self.UID2)
+                self.assertIsNone(hr.resolve_agy({"pid": 200, "cwd": "/proj"}, {}))
+                (proc_root / "200" / "fd" / "15").unlink()
+
+                # 4) fdinfo dev:ino 不匹配（FD 号复用竞态）/ 非 WRITE / 锁主 PID 不符 / deleted 均拒绝
+                self._make_fake_proc_lock(proc_root, real_data, 201, "10", self.UID1, override_ino=999999999)
+                self._make_fake_proc_lock(proc_root, real_data, 202, "10", self.UID1, lock_mode="READ")
+                self._make_fake_proc_lock(proc_root, real_data, 203, "10", self.UID1, lock_pid=999)
+                self._make_fake_proc_lock(proc_root, real_data, 204, "10", self.UID1, target_suffix=" (deleted)")
+                with mock.patch.object(hr, "proc_start", lambda p: 50):
+                    for bad_pid in (201, 202, 203, 204):
+                        self.assertIsNone(hr.resolve_agy({"pid": bad_pid, "cwd": "/proj"}, {}), bad_pid)
+
+                # 5) 扫描前后 proc_start 变化（PID 复用）拒绝
+                starts = iter([42, 99])
+                with mock.patch.object(hr, "proc_start", lambda p: next(starts)):
+                    self.assertIsNone(hr.resolve_agy({"pid": 200, "cwd": "/proj"}, {}))
 
 
 class Fake:
@@ -237,6 +374,70 @@ class LifecycleTest(unittest.TestCase):
             rc = hr.cmd_snapshot(argparse.Namespace(dry_run=False, quiet=True))
         self.assertEqual((rc, calls), (1, []))
         self.assertTrue(self.path().exists())
+
+    def test_safe_fields_rejects_empty_cwd_and_trailing_newline(self):
+        self.start_agent()
+        for bad in (
+            {"session_id": "S1", "cwd": ""},
+            {"session_id": "S1", "cwd": "relative/dir"},
+            {"session_id": "S1\n", "cwd": "/proj"},
+        ):
+            with mock.patch.dict(hr.RESOLVERS, {"claude": lambda fg, v, b=bad: b}):
+                self.snapshot()
+            self.assertFalse(self.path().exists(), bad)
+
+    def test_dry_run_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as fresh:
+            state_root = Path(fresh) / "never-created"
+            with mock.patch.dict(os.environ, {"HERDR_RESUME_STATE": str(state_root), "HC_SESSION": "test"}):
+                self.start_agent()
+                with mock.patch.dict(hr.RESOLVERS, {"claude": lambda fg, v: {"session_id": "bad\nid", "cwd": "/proj"}}):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc = hr.cmd_snapshot(argparse.Namespace(dry_run=True))
+                    self.assertEqual(rc, 0)
+                self.assertFalse(state_root.exists(), "--dry-run 不得创建状态目录、锁或日志")
+
+    def test_agy_lifecycle_same_cwd_and_drop_unresolved(self):
+        uid1 = "07558199-683c-4df1-8fa9-05a1812659de"
+        uid2 = "99355128-7432-493d-9268-3ddfaf113e67"
+        agy_sessions = {201: uid1, 202: uid2}
+
+        def fake_agy_resolve(fg, values):
+            sid = agy_sessions.get(fg["pid"])
+            return {"session_id": sid, "cwd": fg["cwd"], "agent_start": self.fake.proc_start(fg["pid"])} if sid else None
+
+        with mock.patch.dict(hr.RESOLVERS, {"agy": fake_agy_resolve}):
+            # 同目录两个 agy 面板无歧义，各录各的 UUID；exec agy（fg.pid == shell_pid）不录
+            self.fake.procs.update({101: 1, 201: 2, 102: 3, 202: 4, 103: 5})
+            self.fake.terminals["t1"] = {"pid": 101, "fg": {"argv": ["agy"], "name": "agy", "pid": 201, "cwd": "/proj"}}
+            self.fake.terminals["t2"] = {"pid": 102, "fg": {"argv": ["agy", "--model", "pro"], "name": "agy", "pid": 202, "cwd": "/proj"}}
+            self.fake.terminals["t3"] = {"pid": 103, "fg": {"argv": ["agy"], "name": "agy", "pid": 103, "cwd": "/proj"}}
+            self.snapshot()
+            e1 = json.loads(self.path("t1").read_text())
+            e2 = json.loads(self.path("t2").read_text())
+            self.assertEqual((e1["session_id"], e1["ambiguous"], e1["command"]), (uid1, False, ["agy", "--conversation", uid1]))
+            self.assertEqual((e2["session_id"], e2["ambiguous"], e2["command"]), (uid2, False, ["agy", "--conversation", uid2, "--model", "pro"]))
+            self.assertFalse(self.path("t3").exists())
+
+            # 稳态运行中 agy 失锁（如 /new 空界面）：不继承旧条目，直接作废
+            del agy_sessions[201]
+            self.snapshot()
+            self.assertFalse(self.path("t1").exists(), "agy 失锁后不得保留旧会话")
+
+            # t2 重启恢复：claim 后宽限期内 agy 刚拉起尚未加锁，条目须保留
+            self.fake.procs.pop(102)
+            self.fake.procs.pop(202)
+            self.fake.procs[302] = 9
+            self.fake.terminals["t2"] = {"pid": 302, "fg": None}
+            rc, lines = self.claim(302, addr="t2")
+            self.assertEqual(rc, 0)
+            self.assertEqual(lines[1:], ["/proj", f"agy --conversation {uid2} --model pro", "auto"])
+            self.fake.procs[402] = 10
+            self.fake.terminals["t2"]["fg"] = {"argv": ["agy", "--conversation", uid2], "name": "agy", "pid": 402, "cwd": "/proj"}
+            self.snapshot()
+            self.assertTrue(self.path("t2").exists(), "claimed 宽限期内 agy 启动阶段不得误删")
+            self.assertTrue(json.loads(self.path("t2").read_text())["claimed"])
 
 
 class ZshSnippetTest(unittest.TestCase):

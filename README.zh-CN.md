@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-重启之后，让 [Herdr](https://herdr.dev) 终端里的 Claude Code、Codex、Pi 会话回到原位。
+重启之后，让 [Herdr](https://herdr.dev) 终端里的 Claude Code、Codex、Pi、Antigravity CLI（`agy`）会话回到原位。
 
 Herdr 重启后会恢复空间、标签页和分屏，但每个终端里原来在跑的 agent 都没了，只剩一个空 shell，要一个个手动 `--resume`。herdr-resume 会记住每个终端在跑哪个会话；终端恢复后，自动进入原来的目录、带上原来的启动参数，接上原来的对话：
 
@@ -32,6 +32,7 @@ $ claude --resume e9636db5-3a61-4787-b2be-9d2bfb84d9b7 --model opus --permission
 | Claude Code | `claude --resume <id>` | `--model`、`--permission-mode`、`--effort`、`--add-dir`、`--agent`、`--settings`、`--mcp-config` 等 |
 | Codex CLI | `codex resume <id>` | `-m`、`-p`、`-s`、`-a`、`-c`、`--add-dir`、`--search`、`--no-daemon` 等 |
 | Pi | `pi --session <id>` | 模型和思考级别由 Pi 的会话文件自己恢复 |
+| Antigravity CLI（`agy`） | `agy --conversation <id>` | `--model`、`--effort`、`--mode`、`--agent`、`--add-dir`、`--project`、`--sandbox` |
 
 跳过权限确认或沙箱的参数（如 `--dangerously-skip-permissions`、`--yolo`）默认**不会**被带回。
 
@@ -81,6 +82,7 @@ herdr-resume status
 - **最多漏掉 15 秒**：服务每 15 秒记录一次，在崩溃前十几秒内才开始的会话可能来不及记下。
 - **同一目录多个 Codex**：同一个目录里同时开着多个 Codex 时分不清对应关系，恢复时会打开 `codex resume` 的会话列表让你选，并且不会自动执行。
 - **Pi 的启动参数**：Pi 会改写自己的进程名，启动参数读不到，只能靠它的会话文件恢复模型和思考级别。
+- **Antigravity CLI（`agy`）排除场景**：非交互调用（`-p`/`--print`、`stream-json`）、`--remote-agent` 远端会话，以及带临时 `--settings` 启动的会话（无法在不泄漏内容或不放宽权限的前提下安全重放）不会被记录。
 - **只支持 zsh**：bash 和 fish 暂不支持。
 
 ## 排查
@@ -117,7 +119,7 @@ herdr-resume 全程跑在 core 那一侧，不改 agent 的配置，也不装 ho
 
 ## 工作原理
 
-1. 用户服务每 15 秒通过 `hc` 查看每个终端前台在跑什么，然后从 Claude Code、Codex、Pi 各自的会话记录里找出当前的会话 ID。
+1. 用户服务每 15 秒通过 `hc` 查看每个终端前台在跑什么，然后从 Claude Code、Codex、Pi 或 Antigravity CLI（`agy`）各自的会话元数据里找出当前的会话 ID。
 2. herdr 恢复的终端编号不变，但里面是一个新 shell。新 shell 第一次出提示符之前，如果发现这个终端有一条记录、对应的 agent 已经不在了，而且自己就是这个终端的 shell，就认领这条记录，并执行恢复命令。
 3. 你主动退出 agent、提示符回来的那一刻，这条记录就会被删除，所以退出之后再重启也不会被拉起。
 4. core 没在运行时，服务不会调用 `hc`，因为 `hc` 会自动拉起 core。

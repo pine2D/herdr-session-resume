@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Carry over `--no-daemon` when resuming Codex CLI sessions (`codex resume <id> --no-daemon`) so standalone Herdr terminals keep their per-pane isolation after a restart.
 - Keep `↑` recall working after skipping a resume (`n`/`Esc`) when `↑` is bound to an external history widget such as Atuin, using a one-shot ZLE wrapper without inserting synthetic entries into external history databases.
+- Support Antigravity CLI (`agy`) session resume (`agy --conversation <id>`) by verifying each process's active `FLOCK WRITE` lock on `~/.gemini/antigravity-cli/presence/<id>.lock` and matching `conversations/<id>.db`, resolving multiple sessions in the same directory unambiguously while carrying over allowlisted launch options (`--model`, `--effort`, `--mode`, `--agent`, `--add-dir`, `--project`, `--sandbox`).
+
+### Fixed
+
+- Make `herdr-resume snapshot --dry-run` strictly read-only (no state directory creation, lock file writes, or log appends).
+
+### Security
+
+- Require non-empty absolute `cwd` and strict `\Z` end-of-string regex matching (rejecting trailing newlines) in session validation, and sanitize arguments following `--` so prompt text cannot be recorded as dropped option names.
 
 ## [0.1.0] - 2026-11-03
 

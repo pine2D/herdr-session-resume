@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """herdr-resume：记录 herdr 终端里的 agent 会话，终端被恢复后在原位置续上。
 
-快照（snapshot）由定时器周期运行：读 `hc ls/get` 找出前台是 Claude Code / Codex / Pi
-的终端，解析会话 ID，每个终端写一份条目。终端 shell 还活着而 agent 已不在前台
-（用户主动退出）时删除条目；shell 换了（core 重启、WSL 关机后 herdr 给终端新 shell）
+快照（snapshot）由定时器周期运行：读 `hc ls/get` 找出前台是 Claude Code / Codex / Pi /
+Antigravity CLI (agy) 的终端，解析会话 ID，每个终端写一份条目。终端 shell 还活着而 agent
+已不在前台（用户主动退出）时删除条目；shell 换了（core 重启、WSL 关机后 herdr 给终端新 shell）
 时保留条目，等新 shell 第一次出提示符时认领（claim）并恢复。
 """
 
@@ -28,9 +28,12 @@ VERSION = 1
 PENDING_TTL = 7 * 86400
 CLAIM_GRACE = 120
 LOG_LIMIT = 1 << 20
-UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-SESSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+SESSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+PROC_ROOT = Path("/proc")
+AGY_BOOL_TRUE = {"1", "t", "true"}
+AGY_BOOL_FALSE = {"0", "f", "false"}
 
 # 每个 agent 允许带回的启动参数。未列出的参数一律丢弃（含提示词等位置参数）；
 # danger_* 只有设置 HERDR_RESUME_ALLOW_DANGEROUS=1 才保留。
@@ -60,6 +63,15 @@ ARG_SPECS = {
         "danger_flag": set(),
         "danger_value": set(),
         "skip_value": {"--session", "--session-id", "--fork", "--name", "-n", "--export"},
+    },
+    "agy": {
+        "value": {"--model", "--effort", "--mode", "--agent", "--add-dir", "--project"},
+        "flag": {"--sandbox"},
+        "danger_flag": {"--dangerously-skip-permissions"},
+        "danger_value": set(),
+        "skip_value": {"--conversation", "-r", "--resume", "-i", "--prompt-interactive",
+                       "--log-file", "--json-schema", "--input-format", "--output-format",
+                       "--print-timeout", "-p", "--print", "--prompt", "--settings", "-v"},
     },
 }
 
@@ -230,13 +242,62 @@ def log(msg: str) -> None:
 
 # ---------- 参数过滤 ----------
 
+def _agy_flag_name(raw: str) -> str:
+    """Go flag 单/双横线等价：归一化 --x 与 -long 为规范名（-x / --long）。"""
+    if raw.startswith("--") and len(raw) == 3:
+        return raw[1:]
+    if raw.startswith("-") and not raw.startswith("--") and len(raw) > 2:
+        return "-" + raw
+    return raw
+
+
+def _agy_excluded(argv: list) -> bool:
+    """排除不应按本地交互 TUI 自动恢复的 agy 调用（非交互、远端代理、临时 --settings）。"""
+    if not argv or not isinstance(argv[0], str):
+        return True
+    spec = ARG_SPECS["agy"]
+    value_flags = spec["value"] | spec["skip_value"]
+    remote_agent = False
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if not isinstance(arg, str) or arg in ("--", "-") or not arg.startswith("-"):
+            break
+        raw_name, eq, inline = arg.partition("=")
+        name = _agy_flag_name(raw_name)
+        if name in ("-p", "--print", "--prompt", "--settings", "--json-schema"):
+            return True
+        if name == "--remote-agent":
+            if not eq or inline.lower() in AGY_BOOL_TRUE:
+                remote_agent = True
+            elif inline.lower() in AGY_BOOL_FALSE:
+                remote_agent = False
+            else:
+                return True
+            i += 1
+            continue
+        if name in value_flags:
+            val = inline if eq else (argv[i + 1] if i + 1 < len(argv) else "")
+            if name == "--input-format" and val == "stream-json":
+                return True
+            if name == "--output-format" and val in ("json", "stream-json"):
+                return True
+            i += 1 if eq else 2
+            continue
+        i += 1
+    return remote_agent
+
+
 def classify(fg) -> str | None:
     if not isinstance(fg, dict):
         return None
     argv = fg.get("argv") or []
-    names = {fg.get("name") or "", os.path.basename(argv[0]) if argv else ""}
+    exe = os.path.basename(argv[0]) if argv and isinstance(argv[0], str) else ""
+    names = {fg.get("name") or "", exe}
     for agent in ARG_SPECS:
         if agent in names:
+            if agent == "agy" and _agy_excluded(argv):
+                return None
             return agent
     return None
 
@@ -253,8 +314,19 @@ def filter_args(agent: str, argv: list[str], allow_dangerous: bool = False):
     i = 0
     while i < len(args):
         arg = args[i]
-        name, eq, inline = arg.partition("=")
+        if not isinstance(arg, str):
+            i += 1
+            continue
+        if arg == "--":
+            if i + 1 < len(args):
+                dropped.append("<positional/value>")
+            break
+        raw_name, eq, inline = arg.partition("=")
+        name = _agy_flag_name(raw_name) if agent == "agy" else raw_name
         if not arg.startswith("-") or arg == "-":
+            if agent == "agy":
+                dropped.append("<positional/value>")
+                break
             dropped.append(arg)
             i += 1
             continue
@@ -264,10 +336,10 @@ def filter_args(agent: str, argv: list[str], allow_dangerous: bool = False):
             elif i + 1 < len(args):
                 val, step = args[i + 1], 2
             else:
-                dropped.append(arg)
+                dropped.append(name if agent == "agy" else arg)
                 break
             values[name] = val
-            pair = [arg] if eq else [arg, val]
+            pair = [f"{name}={val}"] if eq else [name, val]
             if name in spec["skip_value"]:
                 pass
             elif (name, val) in spec["danger_value"] and not allow_dangerous:
@@ -277,9 +349,17 @@ def filter_args(agent: str, argv: list[str], allow_dangerous: bool = False):
             i += step
             continue
         if name in spec["flag"] or (name in spec["danger_flag"] and allow_dangerous):
-            kept.append(arg)
+            if agent == "agy":
+                if not eq or inline.lower() in AGY_BOOL_TRUE:
+                    if name not in kept:
+                        kept.append(name)
+                else:
+                    kept[:] = [k for k in kept if k != name]
+                    dropped.append(name)
+            else:
+                kept.append(arg)
         else:
-            dropped.append(arg)
+            dropped.append(name if agent == "agy" else arg)
         i += 1
     return kept, dropped, values
 
@@ -366,7 +446,68 @@ def resolve_pi(fg, values):
     return {"session_id": best[1], "cwd": cwd} if best else None
 
 
-RESOLVERS = {"claude": resolve_claude, "codex": resolve_codex, "pi": resolve_pi}
+def agy_data_dir() -> Path:
+    return Path.home() / ".gemini/antigravity-cli"
+
+
+def _fd_holds_write_flock(pid: int, fd_name: str, lock_path: Path) -> bool:
+    """确认 /proc/<pid>/fd/<fd_name> 持有 lock_path 的 FLOCK WRITE 写锁（核对 PID 与 dev:ino）。"""
+    try:
+        st = lock_path.stat()
+        fdinfo = (PROC_ROOT / str(pid) / "fdinfo" / fd_name).read_text()
+    except OSError:
+        return False
+    want_dev_ino = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    for line in fdinfo.splitlines():
+        if not line.startswith("lock:"):
+            continue
+        parts = line.split()
+        # 格式：lock: 1: FLOCK ADVISORY WRITE <pid> <maj>:<min>:<ino> 0 EOF
+        if (len(parts) >= 8 and parts[2] == "FLOCK" and parts[4] == "WRITE"
+                and parts[5] == str(pid) and parts[6] == want_dev_ino):
+            return True
+    return False
+
+
+def resolve_agy(fg, values):
+    pid = fg["pid"]
+    start1 = proc_start(pid)
+    if start1 is None:
+        return None
+    data_dir = agy_data_dir()
+    try:
+        presence_dir = (data_dir / "presence").resolve()
+        entries = list((PROC_ROOT / str(pid) / "fd").iterdir())
+    except OSError:
+        return None
+    cids = set()
+    for fd in entries:
+        try:
+            target = os.readlink(fd)
+        except OSError:
+            continue
+        if target.endswith(" (deleted)") or not target.endswith(".lock"):
+            continue
+        lock_path = Path(target)
+        if lock_path.parent != presence_dir or not UUID_RE.fullmatch(lock_path.stem):
+            continue
+        if not _fd_holds_write_flock(pid, fd.name, lock_path):
+            continue
+        try:
+            if os.readlink(fd) != target:
+                continue
+        except OSError:
+            continue
+        cids.add(lock_path.stem)
+    if proc_start(pid) != start1 or len(cids) != 1:
+        return None
+    cid = next(iter(cids))
+    if not (data_dir / "conversations" / f"{cid}.db").is_file():
+        return None
+    return {"session_id": cid, "cwd": fg.get("cwd") or "", "agent_start": start1}
+
+
+RESOLVERS = {"claude": resolve_claude, "codex": resolve_codex, "pi": resolve_pi, "agy": resolve_agy}
 
 
 def resume_command(agent, sid, kept, ambiguous):
@@ -374,14 +515,18 @@ def resume_command(agent, sid, kept, ambiguous):
         return ["claude", "--resume", sid, *kept]
     if agent == "codex":
         return ["codex", "resume", *([] if ambiguous else [sid]), *kept]
+    if agent == "agy":
+        return ["agy", "--conversation", sid, *kept]
     return ["pi", "--session", sid, *kept]
 
 
 def safe_fields(session_id, cwd, args) -> bool:
-    """会话 ID 只允许常规字符；目录和参数不得含控制字符（防止换行错位后被 zsh 执行）。"""
-    if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+    """会话 ID 只允许常规字符；目录须为非空绝对路径且与参数均不含控制字符。"""
+    if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
         return False
-    return not any(CONTROL_RE.search(s) for s in [cwd or "", *args])
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        return False
+    return not any(CONTROL_RE.search(s) for s in [cwd, *args])
 
 
 def dropped_names(dropped):
@@ -392,7 +537,7 @@ def dropped_names(dropped):
     return names
 
 
-def build_entry(terminal, detail, codex_cwds):
+def build_entry(terminal, detail, codex_cwds, dry_run: bool = False):
     fg = detail.get("foreground")
     agent = classify(fg)
     if not agent or not fg.get("pid") or fg.get("pid") == detail.get("pid"):
@@ -403,10 +548,12 @@ def build_entry(terminal, detail, codex_cwds):
     if not resolved:
         return None
     if not safe_fields(resolved["session_id"], resolved["cwd"], kept):
-        log(f"skip {terminal} {agent}: invalid characters in session ID, directory, or options")
+        if not dry_run:
+            log(f"skip {terminal} {agent}: invalid characters in session ID, directory, or options")
         return None
     ambiguous = agent == "codex" and codex_cwds.get(resolved["cwd"], 0) > 1
     shell_pid = detail.get("pid")
+    agent_start = resolved["agent_start"] if "agent_start" in resolved else proc_start(fg["pid"])
     return {
         "version": VERSION,
         "terminal": terminal,
@@ -419,7 +566,7 @@ def build_entry(terminal, detail, codex_cwds):
         "shell_pid": shell_pid,
         "shell_start": proc_start(shell_pid),
         "agent_pid": fg["pid"],
-        "agent_start": proc_start(fg["pid"]),
+        "agent_start": agent_start,
         "boot_id": boot_id(),
         "where": (detail.get("labels") or {}).get("where", ""),
         "updated_at": int(time.time()),
@@ -470,16 +617,26 @@ def cmd_snapshot(args) -> int:
             codex_cwds[cwd] = codex_cwds.get(cwd, 0) + 1
     now = int(time.time())
     actions = []
-    with locked(sd):
+    with contextlib.nullcontext() if args.dry_run else locked(sd):
         for addr, d in details.items():
             path = sd / f"{addr}.json"
             old = load(path)
-            if classify(d.get("foreground")):
-                entry = build_entry(addr, d, codex_cwds) or inherit_entry(old, d)
+            agent = classify(d.get("foreground"))
+            if agent:
+                entry = build_entry(addr, d, codex_cwds, dry_run=args.dry_run)
+                if not entry and agent != "agy":
+                    entry = inherit_entry(old, d)
                 if entry:
                     if not old or {k: v for k, v in old.items() if k != "updated_at"} != {
                             k: v for k, v in entry.items() if k != "updated_at"}:
                         actions.append(("write", path, entry))
+                    continue
+                if agent != "agy" or not old:
+                    continue
+                if old.get("claimed") and now - int(old.get("updated_at") or 0) < CLAIM_GRACE:
+                    continue
+                if same_shell(old, d.get("pid")):
+                    actions.append(("drop-unresolved", path, old))
                 continue
             if not old:
                 continue
@@ -581,7 +738,7 @@ def cmd_status(args) -> int:
 
 
 HELP = {"en": """\
-herdr-resume — resume Claude Code / Codex / Pi sessions in restored Herdr terminals
+herdr-resume — resume Claude Code / Codex / Pi / Antigravity CLI (agy) sessions in restored Herdr terminals
 
 Usage:
   herdr-resume snapshot [--dry-run]   record the agent session of each terminal once
@@ -605,7 +762,7 @@ Examples:
   herdr-resume snapshot --dry-run
 
 Side effects:
-  snapshot/watch call hc ls/get, read Claude/Codex/Pi session metadata, and write the
+  snapshot/watch call hc ls/get, read Claude/Codex/Pi/agy session metadata, and write the
   state directory and log; claim reassigns an entry to the calling shell.
   --dry-run, status, --version, and --help write nothing.
 
@@ -613,7 +770,7 @@ Exit status:
   0  success (claim: a resumable session was printed); 1  core unreachable or nothing
   to resume; 2  usage error.
 """, "zh": """\
-herdr-resume — herdr 终端恢复后自动续上原 Claude Code / Codex / Pi 会话
+herdr-resume — herdr 终端恢复后自动续上原 Claude Code / Codex / Pi / Antigravity CLI (agy) 会话
 
 用法：
   herdr-resume snapshot [--dry-run]   记录一次当前各终端的 agent 会话
@@ -637,7 +794,7 @@ herdr-resume — herdr 终端恢复后自动续上原 Claude Code / Codex / Pi �
   herdr-resume snapshot --dry-run
 
 副作用：
-  snapshot/watch 调用 hc ls/get，只读 Claude/Codex/Pi 会话元数据，写状态目录与日志；
+  snapshot/watch 调用 hc ls/get，只读 Claude/Codex/Pi/agy 会话元数据，写状态目录与日志；
   claim 把条目改归调用它的 shell。--dry-run、status、--version、--help 不写任何文件。
 
 退出状态：
