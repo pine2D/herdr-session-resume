@@ -21,7 +21,7 @@ $ claude --resume e9636db5-3a61-4787-b2be-9d2bfb84d9b7 --model opus --permission
 | `wsl --shutdown`、Windows 重启、Linux 重启 | 自动恢复 |
 | `hc server restart`（更新 core） | 不需要恢复，程序本来就没中断 |
 | 你自己退出了 agent（`/exit`、Ctrl-D） | 不会被拉起 |
-| 倒计时里按 `n` / `Esc` | 跳过，恢复命令留在 shell 历史里 |
+| 倒计时里按 `n` / `Esc` | 跳过，恢复命令留在 shell 历史里（即使 Atuin 等插件接管了 `↑` 也能按一次 `↑` 找回） |
 
 它只依赖 herdr-core 所在的那台机器，与 Herdr App 跑在哪里无关。App 在 Windows 或 macOS、core 和 agent 在 WSL 或远程 Linux 的用法同样适用。
 

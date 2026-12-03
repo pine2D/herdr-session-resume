@@ -21,7 +21,7 @@ Messages are in English, or in Chinese when your locale is Chinese.
 | `wsl --shutdown`, Windows reboot, Linux reboot | Resumed automatically |
 | `hc server restart` (for example, after a core update) | Nothing to resume; programs keep running |
 | You quit the agent yourself (`/exit`, Ctrl-D) | Not brought back |
-| You press `n` or `Esc` during the countdown | Skipped; the resume command stays in your shell history |
+| You press `n` or `Esc` during the countdown | Skipped; the resume command stays in your shell history (and works with `↑` even when Atuin or another plugin rebinds `↑`) |
 
 Only the machine running herdr-core matters, not where the Herdr App runs. It works the same when the App runs on Windows or macOS and the core and agents run in WSL or on a remote Linux host.
 

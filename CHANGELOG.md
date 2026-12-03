@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Carry over `--no-daemon` when resuming Codex CLI sessions (`codex resume <id> --no-daemon`) so standalone Herdr terminals keep their per-pane isolation after a restart.
+- Keep `↑` recall working after skipping a resume (`n`/`Esc`) when `↑` is bound to an external history widget such as Atuin, using a one-shot ZLE wrapper without inserting synthetic entries into external history databases.
 
 ## [0.1.0] - 2026-11-03
 

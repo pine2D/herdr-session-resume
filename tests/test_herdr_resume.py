@@ -268,6 +268,172 @@ class ZshSnippetTest(unittest.TestCase):
             self.assertFalse(marker.exists(), "描述中的命令替换被执行了")
             self.assertIn("%F{red}", out.stdout + out.stderr)
 
+    def _run_zsh_pty(self, script, env, keystrokes=b"", timeout=15):
+        import pty
+        import select
+        import subprocess
+        import time
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            ["zsh", "-f", "-i", "-c", script],
+            stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+        )
+        os.close(slave)
+        buf = bytearray()
+        try:
+            deadline = time.monotonic() + timeout
+            sent = False
+            while time.monotonic() < deadline:
+                if not sent and keystrokes:
+                    r, _, _ = select.select([master], [], [], 0.05)
+                    if r:
+                        chunk = os.read(master, 4096)
+                        if chunk:
+                            buf.extend(chunk)
+                    if b"skip)" in buf or b"\xe8\xb7\xb3\xe8\xbf\x87" in buf:
+                        os.write(master, keystrokes)
+                        sent = True
+                r, _, _ = select.select([master], [], [], 0.1)
+                if r:
+                    try:
+                        chunk = os.read(master, 4096)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                    except OSError:
+                        break
+                elif proc.poll() is not None:
+                    break
+            proc.wait(timeout=5)
+        finally:
+            os.close(master)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        return proc.returncode, buf.decode("utf-8", errors="replace")
+
+    def test_skip_arms_one_shot_up_for_custom_history_widget(self):
+        """↑ 被第三方历史控件（如 Atuin）接管时，跳过后首次空行 ↑ 填入恢复命令并恢复原绑定。"""
+        import shutil
+        if not shutil.which("zsh"):
+            self.skipTest("zsh 不可用")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "state" / "default").mkdir(parents=True)
+            (tmp / "state" / "default" / "t1.json").write_text("{}")
+            fake = tmp / "fake-claim"
+            fake.write_text("#!/bin/sh\nprintf '%s\\0%s\\0%s\\0%s' "
+                            f"'claude session S1' '{tmp}' 'claude --resume S1' auto\n")
+            fake.chmod(0o755)
+            # 模拟第三方接管 ^[[A 与 ^[OA，用真实按键字节驱动 ZLE 验证：
+            # 1) 非空行输入 "draft" 后按真实 ↑ (\x1b[A) 透传原控件
+            # 2) Ctrl-U 清空后空行按真实 ↑ (\x1b[A) 填入恢复命令并立即恢复原绑定
+            # 3) Ctrl-U 清空后再次按真实 ↑ (\x1b[A) 走原控件
+            script = (
+                "bindkey -e\n"
+                "typeset -g _fake_calls=0 _step=0\n"
+                "_fake_atuin_up() { (( _fake_calls++ )); BUFFER=\"FROM_ATUIN_${_fake_calls}\"; }\n"
+                "zle -N fake-atuin-up _fake_atuin_up\n"
+                "bindkey '^[[A' fake-atuin-up\n"
+                "bindkey '^[OA' fake-atuin-up\n"
+                f"source {self.ROOT / 'herdr-resume.zsh'}\n"
+                f"source {self.ROOT / 'herdr-resume.zsh'}\n"  # 重复 source 幂等
+                "_herdr_resume_precmd\n"
+                "print -r -- \"ARMED_CSI=$(bindkey -M main '^[[A')\"\n"
+                "print -r -- \"ARMED_SS3=$(bindkey -M main '^[OA')\"\n"
+                "print -r -- \"HIST_LAST=$(fc -ln -1)\"\n"
+                "_capture_step() {\n"
+                "  (( _step++ ))\n"
+                "  print -r -- \"STEP_${_step}_BUF=$BUFFER\"\n"
+                "  if (( _step == 2 )); then\n"
+                "    print -r -- \"RESTORED_CSI=$(bindkey -M main '^[[A')\"\n"
+                "    print -r -- \"RESTORED_SS3=$(bindkey -M main '^[OA')\"\n"
+                "  fi\n"
+                "  BUFFER=''\n"
+                "  (( _step == 3 )) && zle accept-line\n"
+                "}\n"
+                "zle -N _capture_step\n"
+                "bindkey '^X' _capture_step\n"
+                "vared -p '' -c _dummy\n"
+            )
+            env = {
+                **os.environ,
+                "HC_TERMINAL_ID": "t1",
+                "HERDR_RESUME_STATE": str(tmp / "state"),
+                "HERDR_RESUME_BIN": str(fake),
+                "HERDR_RESUME_DELAY": "5",
+                "HERDR_RESUME_LANG": "en",
+            }
+            env.pop("HC_SESSION", None)
+            # n 跳过恢复；输入 draft + ↑ + ^X（验非空透传并清 BUFFER）；
+            # 再按 ↑ + ^X（验空行填入恢复命令并恢复绑定）；再按 ↑ + ^X（验走原控件并结束）
+            keys = b"ndraft\x1b[A\x18\x1b[A\x18\x1b[A\x18"
+            rc, out = self._run_zsh_pty(script, env, keystrokes=keys)
+            self.assertEqual(rc, 0, out)
+            self.assertIn('ARMED_CSI="^[[A" _herdr_resume_up_once', out)
+            self.assertIn('ARMED_SS3="^[OA" _herdr_resume_up_once', out)
+            self.assertIn("HIST_LAST=claude --resume S1", out)
+            self.assertIn("STEP_1_BUF=FROM_ATUIN_1", out)
+            self.assertIn("STEP_2_BUF=claude --resume S1", out)
+            self.assertIn('RESTORED_CSI="^[[A" fake-atuin-up', out)
+            self.assertIn('RESTORED_SS3="^[OA" fake-atuin-up', out)
+            self.assertIn("STEP_3_BUF=FROM_ATUIN_2", out)
+
+    def test_skip_disarms_on_next_precmd_and_leaves_native_up_untouched(self):
+        """跳过后未按 ↑ 直接进入下一轮 precmd 应自动解除包装；原生 ↑ 不被改动。"""
+        import shutil
+        if not shutil.which("zsh"):
+            self.skipTest("zsh 不可用")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "state" / "default").mkdir(parents=True)
+            (tmp / "state" / "default" / "t1.json").write_text("{}")
+            fake = tmp / "fake-claim"
+            fake.write_text("#!/bin/sh\nprintf '%s\\0%s\\0%s\\0%s' "
+                            f"'claude session S1' '{tmp}' 'claude --resume S1' auto\n")
+            fake.chmod(0o755)
+            # 1) 第三方绑定下跳过后不按 ↑，下一轮 precmd 解除包装
+            script_custom = (
+                "bindkey -e\n"
+                "_fake_atuin_up() { :; }\n"
+                "zle -N fake-atuin-up _fake_atuin_up\n"
+                "bindkey '^[[A' fake-atuin-up\n"
+                f"source {self.ROOT / 'herdr-resume.zsh'}\n"
+                "_herdr_resume_precmd\n"
+                "print -r -- \"BEFORE_DISARM=$(bindkey -M main '^[[A')\"\n"
+                "_herdr_resume_precmd\n"
+                "print -r -- \"AFTER_DISARM=$(bindkey -M main '^[[A')\"\n"
+            )
+            env = {
+                **os.environ,
+                "HC_TERMINAL_ID": "t1",
+                "HERDR_RESUME_STATE": str(tmp / "state"),
+                "HERDR_RESUME_BIN": str(fake),
+                "HERDR_RESUME_DELAY": "5",
+                "HERDR_RESUME_LANG": "zh",
+            }
+            env.pop("HC_SESSION", None)
+            rc1, out1 = self._run_zsh_pty(script_custom, env, keystrokes=b"\x1b")
+            self.assertEqual(rc1, 0, out1)
+            self.assertIn('BEFORE_DISARM="^[[A" _herdr_resume_up_once', out1)
+            self.assertIn('AFTER_DISARM="^[[A" fake-atuin-up', out1)
+
+            # 2) 原生绑定下跳过不包装 ↑
+            (tmp / "state" / "default" / "t1.json").write_text("{}")
+            script_native = (
+                "bindkey -e\n"
+                "bindkey '^[[A' up-line-or-history\n"
+                "bindkey '^[OA' up-line-or-history\n"
+                f"source {self.ROOT / 'herdr-resume.zsh'}\n"
+                "_herdr_resume_precmd\n"
+                "print -r -- \"NATIVE_CSI=$(bindkey -M main '^[[A')\"\n"
+                "print -r -- \"NATIVE_SS3=$(bindkey -M main '^[OA')\"\n"
+            )
+            rc2, out2 = self._run_zsh_pty(script_native, env, keystrokes=b"n")
+            self.assertEqual(rc2, 0, out2)
+            self.assertIn('NATIVE_CSI="^[[A" up-line-or-history', out2)
+            self.assertIn('NATIVE_SS3="^[OA" up-line-or-history', out2)
+
 
 class CliHelpTest(unittest.TestCase):
     ROOT = Path(__file__).resolve().parent.parent
