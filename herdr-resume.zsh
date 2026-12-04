@@ -8,6 +8,17 @@ typeset -g _herdr_resume_first=1 _herdr_resume_pending= _herdr_resume_skipped=
 typeset -g _herdr_resume_up_keymap= _herdr_resume_up_csi= _herdr_resume_up_ss3=
 typeset -g _herdr_resume_file="${HERDR_RESUME_STATE:-$HOME/.local/state/herdr-resume}/${HC_SESSION:-default}/${HC_TERMINAL_ID}.json"
 
+# herdr-core 0.1.23+ 原生 OSC 7577 恢复通过 zsh -ic/-lic 包装执行：
+# 仅精确匹配官方三种包装串时让渡恢复权并清除旧快照，避免退出 pi 后二次复活，同时不误伤普通 zsh -ic 诊断命令。
+case ${ZSH_EXECUTION_STRING-} in
+  'exec "$1" __resume "$2" --first'|\
+  '"$1" __resume "$2"; exec "$0" -i'|\
+  '"$1" __resume "$2"; exec "$0" -li')
+    command rm -f -- $_herdr_resume_file
+    return 0
+    ;;
+esac
+
 # 界面语言：与 herdr_resume.py 的 lang() 规则一致
 _herdr_resume_zh() {
   local v=${HERDR_RESUME_LANG-}

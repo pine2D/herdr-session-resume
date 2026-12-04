@@ -5,6 +5,7 @@ import argparse
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -700,6 +701,81 @@ class HelpTest(unittest.TestCase):
                 self.assertEqual(hr.main(["--help"]), 0)
             for needle in needles:
                 self.assertIn(needle, out.getvalue())
+
+
+class NativeOsc7577YieldTest(unittest.TestCase):
+    ROOT = Path(__file__).resolve().parent.parent
+    ZSH_SCRIPT = ROOT / "herdr-resume.zsh"
+
+    def _run_zsh_ic(self, exec_str: str, state_dir: Path, terminal: str = "t99") -> subprocess.CompletedProcess[str]:
+        env = {
+            **os.environ,
+            "HC_TERMINAL_ID": terminal,
+            "HC_SESSION": "default",
+            "HERDR_RESUME_STATE": str(state_dir),
+            "ZDOTDIR": str(state_dir / "zdot"),
+        }
+        return subprocess.run(
+            ["zsh", "-ic", exec_str, "zsh", "/bin/true", "dummy"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+        )
+
+    def test_exact_herdr_core_0123_wrappers_clear_stale_record_and_yield(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            zdot = root / "zdot"
+            zdot.mkdir()
+            (zdot / ".zshrc").write_text(
+                f'source "{self.ZSH_SCRIPT}"\n'
+                '(( ${+functions[_herdr_resume_precmd]} )) && print -r -- "HOOK_LOADED" || print -r -- "HOOK_SKIPPED"\n',
+                encoding="utf-8",
+            )
+            rec = root / "default" / "t99.json"
+            rec.parent.mkdir(parents=True)
+
+            wrappers = [
+                'exec "$1" __resume "$2" --first',
+                '"$1" __resume "$2"; exec "$0" -i',
+                '"$1" __resume "$2"; exec "$0" -li',
+            ]
+            for wrapper in wrappers:
+                rec.write_text('{"agent":"pi","cmd":["pi","--session","s1"]}\n', encoding="utf-8")
+                # 模拟 herdr-core 0.1.23 启动包装：start_new_session + DEVNULL 无控制终端，exec "$0" -i 读到 EOF 即自然退出
+                res = subprocess.run(
+                    ["zsh", "-ic", wrapper, "zsh", "/bin/true", "dummy"],
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    capture_output=True,
+                    text=True,
+                    env={
+                        **os.environ,
+                        "HC_TERMINAL_ID": "t99",
+                        "HC_SESSION": "default",
+                        "HERDR_RESUME_STATE": str(root),
+                        "ZDOTDIR": str(zdot),
+                    },
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, (wrapper, res.stderr))
+                self.assertFalse(rec.exists(), f"wrapper 应清理旧快照：{wrapper}")
+                self.assertIn("HOOK_SKIPPED", res.stdout)
+
+    def test_ordinary_diagnostic_mentioning_resume_does_not_delete_record(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            zdot = root / "zdot"
+            zdot.mkdir()
+            (zdot / ".zshrc").write_text(f'source "{self.ZSH_SCRIPT}"\n', encoding="utf-8")
+            rec = root / "default" / "t99.json"
+            rec.parent.mkdir(parents=True)
+            rec.write_text('{"agent":"pi","cmd":["pi","--session","s1"]}\n', encoding="utf-8")
+
+            res = self._run_zsh_ic("print -r -- __resume", root)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(rec.exists(), "普通诊断命令不得误删当前终端的恢复快照")
 
 
 if __name__ == "__main__":

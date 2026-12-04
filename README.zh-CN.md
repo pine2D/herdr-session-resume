@@ -38,7 +38,7 @@ $ claude --resume e9636db5-3a61-4787-b2be-9d2bfb84d9b7 --model opus --permission
 
 ## 要求
 
-- herdr-core（`hc` 命令），已在 0.1.16 上测试
+- herdr-core（`hc` 命令），已在 0.1.16–0.1.23 上测试；当 `herdr-core 0.1.23+` 通过原生 OSC 7577 恢复（如 `pi`）拉起终端时，`herdr-resume.zsh` 会精确识别官方恢复包装命令并自动让渡恢复权、清理旧快照，避免二次拉起。
 - 终端开启了 keep。Herdr App 新建的终端默认开启；用 `hc run` 自己开的终端需要加 `--keep`
 - zsh
 - Python 3.8+，只用标准库

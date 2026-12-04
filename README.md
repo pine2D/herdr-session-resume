@@ -38,7 +38,7 @@ Options that skip permission prompts or the sandbox (such as `--dangerously-skip
 
 ## Requirements
 
-- herdr-core (the `hc` command); tested with 0.1.16
+- herdr-core (the `hc` command); tested with 0.1.16–0.1.23. When `herdr-core 0.1.23+` resumes an OSC 7577 program (such as `pi`) via its zsh wrapper, `herdr-resume.zsh` matches those exact wrappers and yields immediately while clearing any stale snapshot to avoid double-resuming.
 - Terminals with keep enabled. Terminals created by the Herdr App have it on by default; for terminals you start with `hc run`, add `--keep`
 - zsh
 - Python 3.8 or later (standard library only)
