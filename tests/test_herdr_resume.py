@@ -316,16 +316,24 @@ class AgyClassifyAndResolveTest(unittest.TestCase):
                     mock.patch.object(hr, "proc_start_epoch_ms", lambda _pid: 200000), \
                     mock.patch.object(hr, "proc_start", lambda p: int(p) * 10), \
                     mock.patch.object(hr, "boot_id", lambda: BOOT):
-                # 1) 显式 resume A 但同目录另一终端更新了 B：标为 ambiguous，恢复命令退回交互选择器，不静默串到 B
-                d_conflict = {
-                    "pid": 10,
-                    "labels": {},
-                    "foreground": {"pid": 20, "name": "codex", "argv": ["codex", "resume", sid_a, "--no-daemon"], "cwd": "/work/repo"},
-                }
-                ent = hr.build_entry("t1", d_conflict, {"/work/repo": 1})
-                self.assertIsNotNone(ent)
-                self.assertTrue(ent["ambiguous"])
-                self.assertEqual(ent["command"], ["codex", "resume", "--no-daemon"])
+                # 1) 显式 resume A（含选项位于 resume 与 UUID 之间的合法顺序）但同目录另一终端更新了 B：标为 ambiguous，不静默串到 B
+                for argv in (
+                    ["codex", "resume", sid_a, "--no-daemon"],
+                    ["codex", "resume", "-m", "gpt-5.4", sid_a],
+                    ["codex", "resume", "--no-daemon", sid_a],
+                    ["codex", "-m", "gpt-5.4", "resume", "--no-daemon", sid_a],
+                    ["codex", "resume", "--no-daemon"],
+                ):
+                    d_conflict = {
+                        "pid": 10,
+                        "labels": {},
+                        "foreground": {"pid": 20, "name": "codex", "argv": argv, "cwd": "/work/repo"},
+                    }
+                    ent = hr.build_entry("t1", d_conflict, {"/work/repo": 1})
+                    self.assertIsNotNone(ent, argv)
+                    self.assertTrue(ent["ambiguous"], argv)
+                    expected_cmd = ["codex", "resume", *[a for a in argv[1:] if a not in ("resume", sid_a)]]
+                    self.assertEqual(ent["command"], expected_cmd, argv)
 
                 # 2) 用户手工传 --remote 连接远端时，不绑定本地 SQLite 会话
                 d_remote = {
@@ -335,18 +343,41 @@ class AgyClassifyAndResolveTest(unittest.TestCase):
                 }
                 self.assertIsNone(hr.build_entry("t2", d_remote, {"/work/repo": 1}))
 
-                # 3) inherit_entry 对 codex 同样要求有效目录一致，禁止跨目录误继承旧会话
-                old_entry = {"agent": "codex", "cwd": "/work/old", "session_id": sid_a, "command": ["codex", "resume", sid_a]}
+                # 3) inherit_entry：仅 claimed 恢复或同进程延续且同目录可继承；未认领的新 PID、跨目录、--remote 一律拒绝，且 snapshot 立即作废旧条目
+                old_claimed = {"version": hr.VERSION, "agent": "codex", "cwd": "/work/old", "session_id": sid_a, "claimed": True, "agent_pid": 20, "agent_start": 200, "command": ["codex", "resume", sid_a]}
                 d_new_cwd = {
                     "pid": 10,
                     "foreground": {"pid": 22, "name": "codex", "argv": ["codex"], "cwd": "/work/new"},
                 }
-                self.assertIsNone(hr.inherit_entry(old_entry, d_new_cwd))
+                self.assertIsNone(hr.inherit_entry(old_claimed, d_new_cwd))
                 d_same_sub = {
                     "pid": 10,
                     "foreground": {"pid": 22, "name": "codex", "argv": ["codex", "-C", "old"], "cwd": "/work"},
                 }
-                self.assertIsNotNone(hr.inherit_entry(old_entry, d_same_sub))
+                self.assertIsNotNone(hr.inherit_entry(old_claimed, d_same_sub))
+                old_unclaimed = {**old_claimed, "claimed": False, "shell_pid": 10, "shell_start": 100, "boot_id": BOOT}
+                self.assertIsNone(hr.inherit_entry(old_unclaimed, d_same_sub), "同 shell 链内未认领的新 PID 不得继承旧会话")
+
+                # 同一条 shell 命令链内从本地会话切到 --remote / 新 cwd / 无记录新 PID 时，cmd_snapshot 必须作废旧快照防止重启误认领
+                state_root = Path(tmp) / "state"
+                for follow_fg in (
+                    {"pid": 30, "name": "codex", "argv": ["codex", "--remote", "ws://10.0.0.2:9000"], "cwd": "/work/repo"},
+                    {"pid": 31, "name": "codex", "argv": ["codex"], "cwd": "/work/unindexed"},
+                    {"pid": 32, "name": "codex", "argv": ["codex"], "cwd": "/work/empty-same"},
+                ):
+                    fake_hc = lambda *a, fg=follow_fg: (
+                        {"terminals": [{"address": "t1", "state": "live"}]}
+                        if a[0] == "ls"
+                        else {"address": "t1", "pid": 10, "foreground": fg, "labels": {}}
+                    )
+                    t1_file = state_root / "s1" / "t1.json"
+                    t1_file.parent.mkdir(parents=True, exist_ok=True)
+                    hr.write_atomic(t1_file, {**old_unclaimed, "cwd": "/work/empty-same"})
+                    with mock.patch.dict(os.environ, {"HERDR_RESUME_STATE": str(state_root), "HC_SESSION": "s1"}), \
+                            mock.patch.object(hr, "hc", fake_hc), \
+                            mock.patch.object(hr, "core_running", lambda: True):
+                        self.assertEqual(hr.cmd_snapshot(argparse.Namespace(dry_run=False)), 0)
+                        self.assertFalse(t1_file.exists(), f"旧快照未作废: {follow_fg}")
 
 
 class Fake:

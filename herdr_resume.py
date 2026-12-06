@@ -429,13 +429,17 @@ def filter_args(agent: str, argv: list[str], allow_dangerous: bool = False):
         raw_name, eq, inline = arg.partition("=")
         name = _agy_flag_name(raw_name) if agent == "agy" else raw_name
         if not arg.startswith("-") or arg == "-":
-            if agent == "codex" and arg == "resume" and "resume_id" not in values and "resume_subcmd" not in values:
+            if agent == "codex" and arg == "resume" and "resume_subcmd" not in values:
                 values["resume_subcmd"] = "1"
-                if i + 1 < len(args) and isinstance(args[i + 1], str) and not args[i + 1].startswith("-"):
-                    values["resume_id"] = args[i + 1]
-                    i += 2
+                i += 1
+                continue
+            if agent == "codex" and "resume_subcmd" in values and "resume_id" not in values and arg != "-":
+                if UUID_RE.match(arg):
+                    values["resume_id"] = arg
                 else:
-                    i += 1
+                    values["resume_non_uuid"] = "1"
+                    dropped.append(arg)
+                i += 1
                 continue
             if agent == "agy":
                 dropped.append("<positional/value>")
@@ -554,7 +558,8 @@ def resolve_codex(fg, values):
         # 同目录出现其他新活动线程（外部终端动过另一会话，或进程内切换了线程）：降级为人工选择，防串会话
         return {"session_id": active_ids[0], "cwd": cwd, "ambiguous": True}
     if rows:
-        return {"session_id": rows[0][0], "cwd": cwd, "ambiguous": len(rows) > 1}
+        unconfirmed_resume = "resume_subcmd" in values and not rid_valid
+        return {"session_id": rows[0][0], "cwd": cwd, "ambiguous": unconfirmed_resume or len(rows) > 1}
     return None
 
 
@@ -710,8 +715,8 @@ def build_entry(terminal, detail, codex_cwds, dry_run: bool = False):
 
 
 def inherit_entry(old, detail):
-    """agent 在前台但解析不出会话（如恢复后的 Pi 尚未写会话文件）：沿用本终端同 agent、
-    同目录的旧条目，只更新进程身份。"""
+    """agent 在前台但解析不出会话（如恢复后的 Pi 尚未写会话文件，或同一进程瞬时读库失败）：
+    仅在已认领恢复（claimed）或同一进程身份延续且无显式冲突时，沿用本终端同 agent、同目录的旧条目。"""
     fg = unwrap_foreground(detail.get("foreground")) or {}
     agent = classify(fg)
     if not old or old.get("agent") != agent or not fg.get("pid") or fg.get("pid") == detail.get("pid"):
@@ -722,9 +727,19 @@ def inherit_entry(old, detail):
         return None
     if old.get("cwd") != eff_cwd:
         return None
+    fg_start = proc_start(fg["pid"])
+    same_agent_proc = (old.get("agent_pid") == fg["pid"] and old.get("agent_start") == fg_start)
+    if not old.get("claimed") and not same_agent_proc:
+        return None
+    if agent == "codex":
+        rid = values.get("resume_id")
+        if rid and rid != old.get("session_id"):
+            return None
+        if "resume_non_uuid" in values:
+            return None
     shell_pid = detail.get("pid")
     return {**old, "shell_pid": shell_pid, "shell_start": proc_start(shell_pid),
-            "agent_pid": fg["pid"], "agent_start": proc_start(fg["pid"]), "boot_id": boot_id(),
+            "agent_pid": fg["pid"], "agent_start": fg_start, "boot_id": boot_id(),
             "claimed": False, "updated_at": int(time.time())}
 
 
@@ -773,12 +788,14 @@ def cmd_snapshot(args) -> int:
                             k: v for k, v in entry.items() if k != "updated_at"}:
                         actions.append(("write", path, entry))
                     continue
-                if agent != "agy" or not old:
+                if not old:
                     continue
                 if old.get("claimed") and now - int(old.get("updated_at") or 0) < CLAIM_GRACE:
                     continue
-                if same_shell(old, d.get("pid")):
+                if same_shell(old, d.get("pid")) or not old.get("claimed"):
                     actions.append(("drop-unresolved", path, old))
+                elif now - int(old.get("updated_at") or 0) > PENDING_TTL:
+                    actions.append(("drop-expired", path, old))
                 continue
             if not old:
                 continue
