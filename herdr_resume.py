@@ -416,10 +416,6 @@ def filter_args(agent: str, argv: list[str], allow_dangerous: bool = False):
     spec = ARG_SPECS[agent]
     kept, dropped, values = [], [], {}
     args = list(argv[1:])
-    if agent == "codex" and args[:1] == ["resume"]:
-        args = args[1:]
-        if args and not args[0].startswith("-"):
-            values["resume_id"] = args.pop(0)
     i = 0
     while i < len(args):
         arg = args[i]
@@ -433,6 +429,14 @@ def filter_args(agent: str, argv: list[str], allow_dangerous: bool = False):
         raw_name, eq, inline = arg.partition("=")
         name = _agy_flag_name(raw_name) if agent == "agy" else raw_name
         if not arg.startswith("-") or arg == "-":
+            if agent == "codex" and arg == "resume" and "resume_id" not in values and "resume_subcmd" not in values:
+                values["resume_subcmd"] = "1"
+                if i + 1 < len(args) and isinstance(args[i + 1], str) and not args[i + 1].startswith("-"):
+                    values["resume_id"] = args[i + 1]
+                    i += 2
+                else:
+                    i += 1
+                continue
             if agent == "agy":
                 dropped.append("<positional/value>")
                 break
@@ -505,10 +509,16 @@ def codex_cwd(fg, values) -> str:
 
 
 def resolve_codex(fg, values):
+    if "--remote" in values:
+        return None
     cwd = codex_cwd(fg, values)
     start_ms = proc_start_epoch_ms(fg["pid"]) or 0
+    rid = values.get("resume_id")
+    rid_valid = rid if (rid and UUID_RE.match(rid)) else None
     db = codex_state_db()
     rows = []
+    db_ok = False
+    rid_row = None
     if db:
         try:
             con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=3)
@@ -519,15 +529,32 @@ def resolve_codex(fg, values):
                     " AND COALESCE(updated_at_ms, updated_at * 1000) >= ?"
                     " ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC LIMIT 5",
                     (cwd, start_ms - 5000)).fetchall()
+                if rid_valid:
+                    rid_row = con.execute(
+                        "SELECT cwd, archived, source FROM threads WHERE id = ?",
+                        (rid_valid,),
+                    ).fetchone()
+                db_ok = True
             finally:
                 con.close()
         except sqlite3.Error:
             rows = []
+    if rid_valid:
+        if db_ok and rid_row is not None:
+            r_cwd, r_arch, r_src = rid_row
+            if r_cwd != cwd or int(r_arch or 0) != 0 or "subagent" in str(r_src or ""):
+                return None
+        active_ids = [r[0] for r in rows]
+        if not active_ids:
+            if db_ok and rid_row is None:
+                return None
+            return {"session_id": rid_valid, "cwd": cwd, "ambiguous": False}
+        if active_ids == [rid_valid]:
+            return {"session_id": rid_valid, "cwd": cwd, "ambiguous": False}
+        # 同目录出现其他新活动线程（外部终端动过另一会话，或进程内切换了线程）：降级为人工选择，防串会话
+        return {"session_id": active_ids[0], "cwd": cwd, "ambiguous": True}
     if rows:
-        return {"session_id": rows[0][0], "cwd": cwd}
-    rid = values.get("resume_id")
-    if rid and UUID_RE.match(rid):
-        return {"session_id": rid, "cwd": cwd}
+        return {"session_id": rows[0][0], "cwd": cwd, "ambiguous": len(rows) > 1}
     return None
 
 
@@ -660,7 +687,7 @@ def build_entry(terminal, detail, codex_cwds, dry_run: bool = False):
         if not dry_run:
             log(f"skip {terminal} {agent}: invalid characters in session ID, directory, or options")
         return None
-    ambiguous = agent == "codex" and codex_cwds.get(resolved["cwd"], 0) > 1
+    ambiguous = bool(resolved.get("ambiguous")) or (agent == "codex" and codex_cwds.get(resolved["cwd"], 0) > 1)
     shell_pid = detail.get("pid")
     agent_start = resolved["agent_start"] if "agent_start" in resolved else proc_start(fg["pid"])
     return {
@@ -689,7 +716,11 @@ def inherit_entry(old, detail):
     agent = classify(fg)
     if not old or old.get("agent") != agent or not fg.get("pid") or fg.get("pid") == detail.get("pid"):
         return None
-    if agent != "codex" and old.get("cwd") != fg.get("cwd"):
+    _, _, values = filter_args(agent, fg.get("argv") or [])
+    eff_cwd = codex_cwd(fg, values) if agent == "codex" else fg.get("cwd")
+    if agent == "codex" and "--remote" in values:
+        return None
+    if old.get("cwd") != eff_cwd:
         return None
     shell_pid = detail.get("pid")
     return {**old, "shell_pid": shell_pid, "shell_start": proc_start(shell_pid),
@@ -750,6 +781,8 @@ def cmd_snapshot(args) -> int:
                     actions.append(("drop-unresolved", path, old))
                 continue
             if not old:
+                continue
+            if _parse_launcher_wrapper((d.get("foreground") or {}).get("argv") or []) is not None:
                 continue
             if old.get("claimed") and now - int(old.get("updated_at") or 0) < CLAIM_GRACE:
                 continue

@@ -49,6 +49,12 @@ class FilterArgsTest(unittest.TestCase):
             ["codex", "resume", sid, "--no-daemon", "-c", "a=1"],
         )
 
+        # 选项在前、resume 在后（codex -m gpt-5.4 resume <id>）同样能识别 resume_id
+        kept2, dropped2, values2 = hr.filter_args("codex", ["codex", "-m", "gpt-5.4", "resume", sid, "--no-daemon"])
+        self.assertEqual(kept2, ["-m", "gpt-5.4", "--no-daemon"])
+        self.assertEqual(dropped2, [])
+        self.assertEqual(values2["resume_id"], sid)
+
     def test_codex_standalone_no_daemon_carried_over(self):
         sid = "01a19d1b-7d4c-79d2-80c8-6014046f639d"
         kept, dropped, _ = hr.filter_args("codex", ["codex", "--no-daemon", "-m", "gpt-5.4", "initial prompt"])
@@ -289,6 +295,58 @@ class AgyClassifyAndResolveTest(unittest.TestCase):
                 self.assertEqual(c_entry["agent_pid"], 402)
                 self.assertEqual(c_entry["agent_start"], 62)
                 self.assertEqual(c_entry["command"], ["codex", "resume", sid, "-m", "gpt-5.4"])
+
+    def test_codex_explicit_resume_conflict_remote_skip_and_cwd_inherit_guard(self):
+        import sqlite3
+
+        sid_a = "01a19d1b-7d4c-79d2-80c8-6014046f639a"
+        sid_b = "01a19d1b-7d4c-79d2-80c8-6014046f639b"
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "state_5.sqlite"
+            con = sqlite3.connect(db_path)
+            con.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, archived INTEGER, source TEXT, updated_at INTEGER, updated_at_ms INTEGER)"
+            )
+            con.execute("INSERT INTO threads VALUES (?, '/work/repo', 0, 'cli', 100, 100000)", (sid_a,))
+            con.execute("INSERT INTO threads VALUES (?, '/work/repo', 0, 'vscode', 250, 250000)", (sid_b,))
+            con.commit()
+            con.close()
+
+            with mock.patch.object(hr, "codex_state_db", lambda: db_path), \
+                    mock.patch.object(hr, "proc_start_epoch_ms", lambda _pid: 200000), \
+                    mock.patch.object(hr, "proc_start", lambda p: int(p) * 10), \
+                    mock.patch.object(hr, "boot_id", lambda: BOOT):
+                # 1) 显式 resume A 但同目录另一终端更新了 B：标为 ambiguous，恢复命令退回交互选择器，不静默串到 B
+                d_conflict = {
+                    "pid": 10,
+                    "labels": {},
+                    "foreground": {"pid": 20, "name": "codex", "argv": ["codex", "resume", sid_a, "--no-daemon"], "cwd": "/work/repo"},
+                }
+                ent = hr.build_entry("t1", d_conflict, {"/work/repo": 1})
+                self.assertIsNotNone(ent)
+                self.assertTrue(ent["ambiguous"])
+                self.assertEqual(ent["command"], ["codex", "resume", "--no-daemon"])
+
+                # 2) 用户手工传 --remote 连接远端时，不绑定本地 SQLite 会话
+                d_remote = {
+                    "pid": 10,
+                    "labels": {},
+                    "foreground": {"pid": 21, "name": "codex", "argv": ["codex", "--remote", "ws://10.0.0.2:9000"], "cwd": "/work/repo"},
+                }
+                self.assertIsNone(hr.build_entry("t2", d_remote, {"/work/repo": 1}))
+
+                # 3) inherit_entry 对 codex 同样要求有效目录一致，禁止跨目录误继承旧会话
+                old_entry = {"agent": "codex", "cwd": "/work/old", "session_id": sid_a, "command": ["codex", "resume", sid_a]}
+                d_new_cwd = {
+                    "pid": 10,
+                    "foreground": {"pid": 22, "name": "codex", "argv": ["codex"], "cwd": "/work/new"},
+                }
+                self.assertIsNone(hr.inherit_entry(old_entry, d_new_cwd))
+                d_same_sub = {
+                    "pid": 10,
+                    "foreground": {"pid": 22, "name": "codex", "argv": ["codex", "-C", "old"], "cwd": "/work"},
+                }
+                self.assertIsNotNone(hr.inherit_entry(old_entry, d_same_sub))
 
 
 class Fake:
