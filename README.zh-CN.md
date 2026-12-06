@@ -34,7 +34,7 @@ $ claude --resume e9636db5-3a61-4787-b2be-9d2bfb84d9b7 --model opus --permission
 | Pi | `pi --session <id>` | 模型和思考级别由 Pi 的会话文件自己恢复 |
 | Antigravity CLI（`agy`） | `agy --conversation <id>` | `--model`、`--effort`、`--mode`、`--agent`、`--add-dir`、`--project`、`--sandbox` |
 
-跳过权限确认或沙箱的参数（如 `--dangerously-skip-permissions`、`--yolo`）默认**不会**被带回。
+跳过权限确认或沙箱的参数（如 `--dangerously-skip-permissions`、`--yolo`）默认**不会**被带回。经 `prompt-suggest` 交互包装器（`agy-launch` / `codex-launch`）启动的会话同样支持自动穿透识别并还原干净的用户级启动参数。
 
 ## 要求
 

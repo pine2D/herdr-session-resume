@@ -288,7 +288,116 @@ def _agy_excluded(argv: list) -> bool:
     return remote_agent
 
 
+def _parse_launcher_wrapper(argv: list) -> tuple[str, list[str]] | None:
+    """识别透明交互启动包装器（如 prompt-suggest agy-launch / codex-launch），还原 (agent, 用户 argv)。"""
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+        return None
+    idx = 0
+    exe0 = os.path.basename(argv[0])
+    if re.fullmatch(r"python[0-9.]*", exe0):
+        idx = 1
+        while idx < len(argv) and argv[idx].startswith("-") and argv[idx] != "--":
+            # 仅跳过无参单字母解释器标志（如 -B, -I, -S, -u, -E, -s, -O, -OO）
+            if not re.fullmatch(r"-[BISuEsO]+", argv[idx]):
+                return None
+            idx += 1
+        if idx >= len(argv):
+            return None
+        exe0 = os.path.basename(argv[idx])
+    if exe0 != "prompt-suggest" or idx + 1 >= len(argv):
+        return None
+    subcmd = argv[idx + 1]
+    if subcmd not in ("agy-launch", "codex-launch"):
+        return None
+    agent = "agy" if subcmd == "agy-launch" else "codex"
+    rest = argv[idx + 2:]
+    extra = rest[1:] if rest[:1] == ["--"] else rest
+    return agent, [agent, *extra]
+
+
+def _iter_direct_children(ppid: int) -> list[int]:
+    children_file = PROC_ROOT / str(ppid) / "task" / str(ppid) / "children"
+    try:
+        raw = children_file.read_text().split()
+        return [int(tok) for tok in raw if tok.isdigit()]
+    except OSError:
+        pass
+    out = []
+    try:
+        entries = list(PROC_ROOT.iterdir())
+    except OSError:
+        return out
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+            fields = stat[stat.rfind(")") + 2:].split()
+            if len(fields) >= 2 and int(fields[1]) == ppid:
+                out.append(int(entry.name))
+        except (OSError, ValueError, IndexError):
+            continue
+    return out
+
+
+def unwrap_foreground(fg) -> dict | None:
+    """若前台是已知交互启动包装器，穿透至唯一真实子进程并还原用户级启动参数；否则原样返回。"""
+    if not isinstance(fg, dict):
+        return fg
+    parsed = _parse_launcher_wrapper(fg.get("argv") or [])
+    if parsed is None:
+        return fg
+    agent, user_argv = parsed
+    wpid = fg.get("pid")
+    if not wpid:
+        return {}
+    try:
+        wpid_int = int(wpid)
+    except (TypeError, ValueError):
+        return {}
+    w_start = proc_start(wpid_int)
+    if w_start is None:
+        return {}
+    matches = []
+    for cpid in _iter_direct_children(wpid_int):
+        c_start = proc_start(cpid)
+        if c_start is None:
+            continue
+        try:
+            stat = (PROC_ROOT / str(cpid) / "stat").read_text()
+            lparen = stat.find("(")
+            rparen = stat.rfind(")")
+            if lparen < 0 or rparen <= lparen:
+                continue
+            comm = stat[lparen + 1:rparen]
+            fields = stat[rparen + 2:].split()
+            if len(fields) < 2 or int(fields[1]) != wpid_int:
+                continue
+            raw_cmd = (PROC_ROOT / str(cpid) / "cmdline").read_bytes()
+        except (OSError, ValueError):
+            continue
+        c_argv = [p.decode("utf-8", "surrogateescape") for p in raw_cmd.rstrip(b"\0").split(b"\0")] if raw_cmd else []
+        c_exe = os.path.basename(c_argv[0]) if c_argv else ""
+        if agent not in {comm, c_exe}:
+            continue
+        if agent == "codex" and len(c_argv) > 1 and c_argv[1] == "app-server":
+            continue
+        if agent == "agy" and _agy_excluded(c_argv):
+            continue
+        if proc_start(cpid) != c_start:
+            continue
+        child_cwd = fg.get("cwd") or ""
+        with contextlib.suppress(OSError):
+            child_cwd = os.readlink(PROC_ROOT / str(cpid) / "cwd")
+        matches.append((cpid, child_cwd))
+    if proc_start(wpid_int) != w_start or len(matches) != 1:
+        return {}
+    cpid, child_cwd = matches[0]
+    return {**fg, "pid": cpid, "name": agent, "argv": user_argv, "cwd": child_cwd}
+
+
 def classify(fg) -> str | None:
+    fg = unwrap_foreground(fg)
     if not isinstance(fg, dict):
         return None
     argv = fg.get("argv") or []
@@ -538,7 +647,7 @@ def dropped_names(dropped):
 
 
 def build_entry(terminal, detail, codex_cwds, dry_run: bool = False):
-    fg = detail.get("foreground")
+    fg = unwrap_foreground(detail.get("foreground"))
     agent = classify(fg)
     if not agent or not fg.get("pid") or fg.get("pid") == detail.get("pid"):
         return None
@@ -576,7 +685,7 @@ def build_entry(terminal, detail, codex_cwds, dry_run: bool = False):
 def inherit_entry(old, detail):
     """agent 在前台但解析不出会话（如恢复后的 Pi 尚未写会话文件）：沿用本终端同 agent、
     同目录的旧条目，只更新进程身份。"""
-    fg = detail.get("foreground") or {}
+    fg = unwrap_foreground(detail.get("foreground")) or {}
     agent = classify(fg)
     if not old or old.get("agent") != agent or not fg.get("pid") or fg.get("pid") == detail.get("pid"):
         return None
@@ -608,9 +717,10 @@ def cmd_snapshot(args) -> int:
         if not getattr(args, "quiet", False):
             print(f"herdr-resume: {exc}", file=sys.stderr)
         return 1
+    unwrapped = {addr: unwrap_foreground(d.get("foreground")) for addr, d in details.items()}
     codex_cwds = {}
-    for d in details.values():
-        fg = d.get("foreground") or {}
+    for addr, d in details.items():
+        fg = unwrapped[addr] or {}
         if classify(fg) == "codex":
             _, _, values = filter_args("codex", fg.get("argv") or [])
             cwd = codex_cwd(fg, values)
@@ -621,11 +731,12 @@ def cmd_snapshot(args) -> int:
         for addr, d in details.items():
             path = sd / f"{addr}.json"
             old = load(path)
-            agent = classify(d.get("foreground"))
+            d_unwrapped = {**d, "foreground": unwrapped[addr]}
+            agent = classify(unwrapped[addr])
             if agent:
-                entry = build_entry(addr, d, codex_cwds, dry_run=args.dry_run)
+                entry = build_entry(addr, d_unwrapped, codex_cwds, dry_run=args.dry_run)
                 if not entry and agent != "agy":
-                    entry = inherit_entry(old, d)
+                    entry = inherit_entry(old, d_unwrapped)
                 if entry:
                     if not old or {k: v for k, v in old.items() if k != "updated_at"} != {
                             k: v for k, v in entry.items() if k != "updated_at"}:

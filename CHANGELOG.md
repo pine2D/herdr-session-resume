@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Unwrap interactive `prompt-suggest` launch wrappers (`agy-launch` and `codex-launch`) to resolve the underlying `agy` or `codex` TUI child process, verify child lock/liveness identity, ignore sibling `codex app-server` helpers, and reconstruct clean user-level resume arguments without transient `--remote` socket flags.
 - Make `herdr-resume snapshot --dry-run` strictly read-only (no state directory creation, lock file writes, or log appends).
 
 ### Security

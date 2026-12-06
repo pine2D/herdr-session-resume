@@ -202,6 +202,94 @@ class AgyClassifyAndResolveTest(unittest.TestCase):
                 with mock.patch.object(hr, "proc_start", lambda p: next(starts)):
                     self.assertIsNone(hr.resolve_agy({"pid": 200, "cwd": "/proj"}, {}))
 
+    def _write_fake_child(self, proc_root: Path, pid: int, ppid: int, comm: str,
+                          argv: list[str], cwd: str = "/proj", start_ticks: int = 88):
+        pdir = proc_root / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        # stat: pid (comm) state ppid ... field[21]=starttime (after ') ' index 19)
+        tail = ["S", str(ppid)] + ["0"] * 17 + [str(start_ticks), "0", "0"]
+        (pdir / "stat").write_text(f"{pid} ({comm}) " + " ".join(tail) + "\n")
+        (pdir / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+        cwd_link = pdir / "cwd"
+        if cwd_link.exists() or cwd_link.is_symlink():
+            cwd_link.unlink()
+        os.symlink(cwd, cwd_link)
+
+    def test_unwrap_prompt_suggest_agy_and_codex_launchers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            proc_root = tmp / "proc"
+            data_dir = tmp / "agy-data"
+            data_dir.mkdir()
+
+            # 1) agy-launch 穿透到真实 agy 子进程并核验子进程持有的 presence 写锁
+            self._write_fake_child(proc_root, 300, 100, "python3",
+                                   ["python3", "/usr/local/bin/prompt-suggest", "agy-launch", "--", "--model", "pro"],
+                                   cwd="/work/repo", start_ticks=50)
+            self._write_fake_child(proc_root, 301, 300, "agy",
+                                   ["/usr/local/bin/agy", "--model", "pro"],
+                                   cwd="/work/repo", start_ticks=55)
+            self._make_fake_proc_lock(proc_root, data_dir, 301, "9", self.UID1)
+
+            starts = {100: 10, 300: 50, 301: 55, 400: 60, 401: 61, 402: 62}
+            with mock.patch.object(hr, "PROC_ROOT", proc_root), \
+                    mock.patch.object(hr, "agy_data_dir", lambda: data_dir), \
+                    mock.patch.object(hr, "boot_id", lambda: BOOT), \
+                    mock.patch.object(hr, "proc_start", lambda p: starts.get(int(p))):
+                detail = {
+                    "pid": 100,
+                    "labels": {"where": "work / chat"},
+                    "foreground": {
+                        "pid": 300,
+                        "name": "python3",
+                        "argv": ["python3", "/usr/local/bin/prompt-suggest", "agy-launch", "--", "--model", "pro"],
+                        "cwd": "/work/repo",
+                    },
+                }
+                entry = hr.build_entry("t9", detail, {})
+                self.assertIsNotNone(entry)
+                self.assertEqual(entry["agent"], "agy")
+                self.assertEqual(entry["agent_pid"], 301)
+                self.assertEqual(entry["agent_start"], 55)
+                self.assertEqual(entry["session_id"], self.UID1)
+                self.assertEqual(entry["command"], ["agy", "--conversation", self.UID1, "--model", "pro"])
+
+                # 非交互参数即使走 agy-launch 也必须被排除
+                non_inter = {
+                    **detail["foreground"],
+                    "argv": ["python3", "/usr/local/bin/prompt-suggest", "agy-launch", "--", "-p", "hi"],
+                }
+                self.assertIsNone(hr.classify(non_inter))
+
+                # 2) codex-launch 同时存在 app-server 与 --remote TUI 子进程：跳过 app-server 并还原用户级参数
+                sid = "01a19d1b-7d4c-79d2-80c8-6014046f639d"
+                self._write_fake_child(proc_root, 400, 100, "python3",
+                                       ["python3", "-B", "/bin/prompt-suggest", "codex-launch", "--", "resume", sid, "-m", "gpt-5.4"],
+                                       cwd="/work/repo", start_ticks=60)
+                self._write_fake_child(proc_root, 401, 400, "codex",
+                                       ["/bin/codex", "app-server", "--listen", "unix:///tmp/ps.sock"],
+                                       cwd="/work/repo", start_ticks=61)
+                self._write_fake_child(proc_root, 402, 400, "codex",
+                                       ["/bin/codex", "resume", sid, "--remote", "unix:///tmp/ps.sock", "-m", "gpt-5.4"],
+                                       cwd="/work/repo", start_ticks=62)
+                codex_detail = {
+                    "pid": 100,
+                    "labels": {},
+                    "foreground": {
+                        "pid": 400,
+                        "name": "python3",
+                        "argv": ["python3", "-B", "/bin/prompt-suggest", "codex-launch", "--", "resume", sid, "-m", "gpt-5.4"],
+                        "cwd": "/work/repo",
+                    },
+                }
+                with mock.patch.object(hr, "codex_state_db", lambda: None):
+                    c_entry = hr.build_entry("t10", codex_detail, {"/work/repo": 1})
+                self.assertIsNotNone(c_entry)
+                self.assertEqual(c_entry["agent"], "codex")
+                self.assertEqual(c_entry["agent_pid"], 402)
+                self.assertEqual(c_entry["agent_start"], 62)
+                self.assertEqual(c_entry["command"], ["codex", "resume", sid, "-m", "gpt-5.4"])
+
 
 class Fake:
     """可变的假 herdr 世界：terminals[addr] = {pid, fg: {...} | None}；procs[pid] = start。"""
@@ -565,6 +653,7 @@ class ZshSnippetTest(unittest.TestCase):
                 "HERDR_RESUME_BIN": str(fake),
                 "HERDR_RESUME_DELAY": "5",
                 "HERDR_RESUME_LANG": "en",
+                "HERDR_RESUME_MODE": "auto",
             }
             env.pop("HC_SESSION", None)
             # n 跳过恢复；输入 draft + ↑ + ^X（验非空透传并清 BUFFER）；
@@ -613,6 +702,7 @@ class ZshSnippetTest(unittest.TestCase):
                 "HERDR_RESUME_BIN": str(fake),
                 "HERDR_RESUME_DELAY": "5",
                 "HERDR_RESUME_LANG": "zh",
+                "HERDR_RESUME_MODE": "auto",
             }
             env.pop("HC_SESSION", None)
             rc1, out1 = self._run_zsh_pty(script_custom, env, keystrokes=b"\x1b")

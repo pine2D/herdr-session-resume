@@ -34,7 +34,7 @@ Only the machine running herdr-core matters, not where the Herdr App runs. It wo
 | Pi | `pi --session <id>` | Pi restores the model and thinking level from its own session file |
 | Antigravity CLI (`agy`) | `agy --conversation <id>` | `--model`, `--effort`, `--mode`, `--agent`, `--add-dir`, `--project`, `--sandbox` |
 
-Options that skip permission prompts or the sandbox (such as `--dangerously-skip-permissions` or `--yolo`) are **not** carried over by default.
+Options that skip permission prompts or the sandbox (such as `--dangerously-skip-permissions` or `--yolo`) are **not** carried over by default. Sessions launched through `prompt-suggest` interactive wrappers (`agy-launch` / `codex-launch`) are unwrapped automatically so child session locks and clean user-level flags are preserved.
 
 ## Requirements
 
