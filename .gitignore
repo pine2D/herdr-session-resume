@@ -21,3 +21,4 @@ CLAUDE.local.md
 .claude/settings.local.json
 .serena/
 .codegraph/
+/LOCAL_DEPLOY.md

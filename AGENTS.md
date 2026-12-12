@@ -1,6 +1,6 @@
 # herdr-session-resume 开发约定
 
-面向用户的说明在 README.md（英文）和 README.zh-CN.md（中文）。本文件写给维护者和 AI 编码助手：结构、约束、实测事实、验证方法。本机部署细节在 `CLAUDE.local.md`（不入库）。
+面向用户的说明在 README.md（英文）和 README.zh-CN.md（中文）。本文件写给维护者和 AI 编码助手：结构、约束、实测事实、验证方法。涉及本机部署时，如有 `LOCAL_DEPLOY.md` 请先阅读。该文件不入库。
 
 ## 结构
 
@@ -112,7 +112,7 @@ hc server start && hc server status   # 核对 core id 不是 default 的那个
 - 使用 Conventional Commits，摘要用中文，例如 `feat(codex): 支持 --profile 参数带回`、`fix(zsh): …`。
 - scope 按模块取：`core`（herdr_resume.py）、`zsh`、`install`、`service`、`docs`、`test`，或具体 agent 名（`claude`、`codex`、`pi`）。
 - 一个提交只做一件事；行为变化和 CHANGELOG、README 的对应更新放在同一个提交里。
-- 提交前跑完「验证」一节的全部检查；不提交 `CLAUDE.local.md`、运行时状态、日志和个人路径。
+- 提交前跑完「验证」一节的全部检查；不提交 `LOCAL_DEPLOY.md`、运行时状态、日志和个人路径。
 
 ## 许可证
 
@@ -124,4 +124,4 @@ MIT（见 `LICENSE`）。引入外部代码或参考实现前，确认其许可�
 - README 维护两种语言：`README.md` 为英文（默认），`README.zh-CN.md` 为简体中文，顶部互链。两份事实、命令、表格行必须一一对应，任何改动在同一个提交里同步；各自按本语言习惯行文，不逐句直译。
 - 行为、参数白名单或支持的 agent 有变化时，同步更新两份 README 的「Supported agents / 支持的 agent」「Known limitations / 已知限制」，以及本文件的「实测事实」「兼容版本」和 CHANGELOG。
 - 终端提示和 `--help` 有中英两套：Python 侧在 `MESSAGES` / `HELP` 里成对维护（测试会核对两边的键一致），zsh 和 `install.sh` 侧用 `_herdr_resume_zh` / `is_zh` 分支。三处的语言判断规则必须一致：`HERDR_RESUME_LANG` 优先，其次 `LC_ALL` > `LC_MESSAGES` > `LANG`，只有在结果不是 C/POSIX 时才看 `LANGUAGE`。日志文件和状态文件只用英文。改动提示文字时，同步更新 README 里的输出示例。
-- CLAUDE.md 是维护者文档，用中文。
+- AGENTS.md 是维护者文档，用中文。
