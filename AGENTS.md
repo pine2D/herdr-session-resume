@@ -83,7 +83,7 @@ hc server start && hc server status   # 核对 core id 不是 default 的那个
 
 | 组件 | 验证版本 | 依赖的接口 |
 |---|---|---|
-| herdr-core / hc | 0.1.16 / 0.1.22 | `hc ls/get --json`、keep 恢复、socket 路径 |
+| herdr-core / hc | 0.1.16 / 0.1.22 / 0.1.23 | `hc ls/get --json`、keep 恢复、socket 路径。0.1.23 起还需核对 OSC 7577 的 zsh 恢复命令，确保 `herdr-resume.zsh` 让出恢复权，避免重复启动 |
 | Claude Code | 2.1.316 | `~/.claude/sessions/<pid>.json`、`--resume` |
 | Codex CLI | 0.172.0 | `state_*.sqlite` 的 `threads` 表、`codex resume`、`--no-daemon` |
 | Pi | 1.4.0 | `~/.pi/agent/sessions/**.jsonl` 首行、`--session` |
